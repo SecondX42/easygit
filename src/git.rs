@@ -23,6 +23,7 @@ pub enum RefKind {
 pub struct RefInfo {
     pub full: String,
     pub display: String,
+    pub target: String,
     pub kind: RefKind,
     pub current: bool,
 }
@@ -180,7 +181,7 @@ pub fn refs(root: &str) -> Result<Vec<RefInfo>, String> {
         Some(root),
         &[
             "-c", "core.quotepath=false", "for-each-ref",
-            "--format=%(refname)%1f%(HEAD)%1e",
+            "--format=%(refname)%1f%(HEAD)%1f%(objectname)%1e",
             "refs/heads",
             "refs/remotes",
             "refs/tags",
@@ -196,6 +197,7 @@ pub fn refs(root: &str) -> Result<Vec<RefInfo>, String> {
         let mut it = rec.split('\u{1f}');
         let full = it.next().unwrap_or("").trim().to_string();
         let head = it.next().unwrap_or("").trim() == "*";
+        let target = it.next().unwrap_or("").trim().to_string();
         let (kind, display) = if let Some(n) = full.strip_prefix("refs/heads/") {
             (RefKind::Head, n.to_string())
         } else if let Some(n) = full.strip_prefix("refs/remotes/") {
@@ -208,7 +210,7 @@ pub fn refs(root: &str) -> Result<Vec<RefInfo>, String> {
         } else {
             continue;
         };
-        list.push(RefInfo { full, display, kind, current: head });
+        list.push(RefInfo { full, display, target, kind, current: head });
     }
     list.sort_by(|a, b| {
         let rank = |k: RefKind| match k {

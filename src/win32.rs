@@ -447,8 +447,6 @@ pub fn ptr_lit(id: usize) -> LPCWSTR {
 
 /// COLORREF (0x00BBGGRR) из ARGB (0xAARRGGBB)
 pub fn cref(argb: u32) -> u32 {
-    let r = argb & 0xFF;
-    let g = (argb >> 8) & 0xFF;
-    let b = (argb >> 16) & 0xFF;
-    r | (g << 8) | (b << 16)
+    // ARGB 0xAARRGGBB -> COLORREF 0x00RRGGBB (R/B не меняются местами).
+    argb & 0x00FF_FFFF
 }

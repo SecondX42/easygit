@@ -119,6 +119,7 @@ pub struct App {
     sel_hash: Option<String>,
     detail: Option<git::Detail>,
     detail_cache: HashMap<String, git::Detail>,
+    hash_pos: HashMap<String, usize>,
     loading_log: bool,
     loading_detail: bool,
     gen: u64,
@@ -171,6 +172,7 @@ impl App {
             sel_hash: None,
             detail: None,
             detail_cache: HashMap::new(),
+            hash_pos: HashMap::new(),
             loading_log: false,
             loading_detail: false,
             gen: 0,
@@ -394,6 +396,12 @@ impl App {
                             self.repo = Some(repo);
                             self.refs = ok.refs;
                             self.commits = ok.commits;
+                            self.hash_pos = self
+                                .commits
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| (c.hash.clone(), i))
+                                .collect();
                             self.lanes = ok.lanes;
                             self.fit_refs_pane();
 
@@ -423,6 +431,7 @@ impl App {
                         Err(e) => {
                             self.error = Some(e);
                             self.commits.clear();
+                            self.hash_pos.clear();
                             self.refs.clear();
                             self.repo = None;
                             self.opened_at = None;
@@ -600,6 +609,13 @@ impl App {
         let pos = (scroll / maxs).clamp(0.0, 1.0);
         let ty = track.y as f32 + (track.h as f32 - th) * pos;
         Some((track, Rect::new(track.x, ty as i32, track.w, th as i32)))
+    }
+
+    fn ref_lane_color(&self, idx: Option<usize>) -> Option<u32> {
+        let r = self.refs.get(idx?)?;
+        let pos = *self.hash_pos.get(&r.target)?;
+        let c = self.commits.get(pos)?;
+        Some(lane_color(c.lane))
     }
 
     fn ref_rows(&self) -> Vec<RefRow> {
@@ -1111,16 +1127,20 @@ impl App {
                     } else if hot {
                         p.round(row.rect.inset(self.s(2.0)), self.s(5.0) as f32, HOVER);
                     }
+                    let lane = self.ref_lane_color(row.ref_index);
                     let color = match row.kind {
                         RefRowKind::All => TEXT_DIM,
                         RefRowKind::Ref(k) => match k {
-                            RefKind::Head => if row.current { ACCENT } else { TEXT_DIM },
-                            RefKind::Remote => PURPLE,
+                            RefKind::Head | RefKind::Remote => lane.unwrap_or(TEXT_DIM),
                             RefKind::Tag => YELLOW,
                         },
                         _ => TEXT_DIM,
                     };
-                    let color = if row.selected { TEXT } else { color };
+                    let color = if row.selected && matches!(row.kind, RefRowKind::All) {
+                        TEXT
+                    } else {
+                        color
+                    };
                     // точка
                     let dcx = (row.rect.x + self.s(9.0)) as f32;
                     let dcy = (row.rect.y + row.rect.h / 2) as f32;
@@ -1130,14 +1150,9 @@ impl App {
                             p.circle(dcx, dcy, dot * 0.8, TEXT_FAINT);
                         }
                         RefRowKind::Ref(k) => {
-                            let c = if row.current {
-                                ACCENT
-                            } else {
-                                match k {
-                                    RefKind::Head => ACCENT,
-                                    RefKind::Remote => PURPLE,
-                                    RefKind::Tag => YELLOW,
-                                }
+                            let c = match k {
+                                RefKind::Head | RefKind::Remote => lane.unwrap_or(TEXT_FAINT),
+                                RefKind::Tag => YELLOW,
                             };
                             if row.current {
                                 p.circle(dcx, dcy, dot + 1.4, mix(c, PANEL, 0.65));
@@ -1262,13 +1277,14 @@ impl App {
             let selected = i == self.sel;
             let hovered = self.hover == Hover::Row(i);
             let merge = c.parents.len() > 1;
+            let lane = lane_color(c.lane);
 
             let row_bg = if selected {
                 SEL
             } else if hovered {
                 HOVER
             } else if merge {
-                mix(PANEL_2, ACCENT, 0.035)
+                mix(PANEL_2, lane, 0.05)
             } else {
                 mix(PANEL_2, BG, 0.55)
             };
@@ -1278,12 +1294,12 @@ impl App {
                 p.round(
                     Rect::new(list.x + self.s(4.0), y + self.s(7.0), self.s(3.0), row_h as i32 - self.s(14.0)),
                     self.s(1.5) as f32,
-                    ACCENT,
+                    lane,
                 );
             } else if hovered {
                 p.round(rr.inset(self.s(2.0)), self.s(6.0) as f32, HOVER);
             } else if merge {
-                p.round(rr.inset(self.s(2.0)), self.s(6.0) as f32, mix(PANEL_2, ACCENT, 0.035));
+                p.round(rr.inset(self.s(2.0)), self.s(6.0) as f32, row_bg);
             }
 
             // --- граф ---
@@ -1348,24 +1364,34 @@ impl App {
             let mut hidden = 0;
             for chip in &c.chips {
                 let tw = p.text_width(&chip.text, self.fonts.small).min(self.s(130.0));
-                let cw = tw + self.s(14.0);
+                let cw = tw + self.s(21.0);
                 if chip_x + cw > chips_right || shown >= 2 {
                     hidden += 1;
                     continue;
                 }
                 let (bg, fg) = match chip.kind {
-                    ChipKind::Local => (tint(ACCENT, PANEL_2, 0.18), ACCENT),
-                    ChipKind::Remote => (tint(PURPLE, PANEL_2, 0.18), PURPLE),
+                    ChipKind::Local | ChipKind::Remote => (tint(lane, PANEL_2, 0.18), lane),
                     ChipKind::Tag => (tint(YELLOW, PANEL_2, 0.16), YELLOW),
                 };
                 let cr = Rect::new(chip_x, y + (rr.h - chip_h) / 2, cw, chip_h);
                 p.round(cr, self.s(4.0) as f32, bg);
+                p.circle(
+                    (cr.x + self.s(7.0)) as f32,
+                    (cr.y + cr.h / 2) as f32,
+                    self.s(2.3) as f32,
+                    fg,
+                );
                 p.text(
                     &chip.text,
-                    Rect::new(cr.x + self.s(3.0), cr.y, cr.w - self.s(6.0), cr.h),
+                    Rect::new(
+                        cr.x + self.s(12.0),
+                        cr.y,
+                        (cr.w - self.s(16.0)).max(0),
+                        cr.h,
+                    ),
                     fg,
                     self.fonts.small,
-                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
                 chip_x += cw + self.s(4.0);
                 shown += 1;
@@ -1386,32 +1412,36 @@ impl App {
                 }
             }
 
-            // --- сообщение (у слияний справа остаётся место под метку) ---
-            let merge_label = if merge { Some("слияние") } else { None };
+            // --- сообщение (метка слияния идёт сразу за текстом) ---
+            let merge_label = if merge { Some("слияние веток") } else { None };
             let label_w = merge_label
                 .map(|l| p.text_width(l, self.fonts.small))
                 .unwrap_or(0);
-            let subject_w = (subj_w - if merge { label_w + self.s(12.0) } else { 0 }).max(0);
+            let space = if merge { label_w + self.s(12.0) } else { 0 };
+            let avail = (subj_w - space).max(0);
+            let text_w = (p.text_width(&c.subject, self.fonts.ui) + self.s(2.0)).min(avail);
             p.text(
                 &c.subject,
-                Rect::new(subj_x, y, subject_w, rr.h),
+                Rect::new(subj_x, y, text_w, rr.h),
                 TEXT,
                 self.fonts.ui,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
             if let Some(label) = merge_label {
-                p.text(
-                    label,
-                    Rect::new(
-                        subj_x + subject_w + self.s(12.0),
-                        y,
-                        label_w.max(0) + self.s(2.0),
-                        rr.h,
-                    ),
-                    TEXT_DIM,
-                    self.fonts.small,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
+                if text_w > 0 && avail > 0 {
+                    p.text(
+                        label,
+                        Rect::new(
+                            subj_x + text_w + self.s(10.0),
+                            y,
+                            label_w + self.s(2.0),
+                            rr.h,
+                        ),
+                        TEXT_DIM,
+                        self.fonts.small,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                }
             }
 
             // --- автор и дата ---
@@ -1490,6 +1520,7 @@ impl App {
         let email = c.email.clone();
         let time = c.time;
         let chips = c.chips.clone();
+        let lane = lane_color(c.lane);
         let is_merge = c.parents.len() > 1;
 
         if self.detail.is_some() {
@@ -1560,24 +1591,29 @@ impl App {
             let mut cx = x;
             for chip in &chips {
                 let tw = p.text_width(&chip.text, self.fonts.small);
-                let cw = tw + self.s(16.0);
+                let cw = tw + self.s(22.0);
                 if cx + cw > x + content_w && cx > x {
                     cx = x;
                     y += chip_h + self.s(4.0);
                 }
                 let (bg, fg) = match chip.kind {
-                    ChipKind::Local => (tint(ACCENT, PANEL, 0.18), ACCENT),
-                    ChipKind::Remote => (tint(PURPLE, PANEL, 0.18), PURPLE),
+                    ChipKind::Local | ChipKind::Remote => (tint(lane, PANEL, 0.18), lane),
                     ChipKind::Tag => (tint(YELLOW, PANEL, 0.16), YELLOW),
                 };
                 let cr = Rect::new(cx, y, cw, chip_h);
                 p.round(cr, self.s(4.0) as f32, bg);
+                p.circle(
+                    (cr.x + self.s(7.0)) as f32,
+                    (cr.y + cr.h / 2) as f32,
+                    self.s(2.3) as f32,
+                    fg,
+                );
                 p.text(
                     &chip.text,
-                    cr,
+                    Rect::new(cr.x + self.s(12.0), cr.y, (cr.w - self.s(16.0)).max(0), cr.h),
                     fg,
                     self.fonts.small,
-                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
                 cx += cw + self.s(5.0);
             }
