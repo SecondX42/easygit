@@ -29,7 +29,6 @@ struct Fonts {
     bold: HFONT,
     title: HFONT,
     h1: HFONT,
-    mono: HFONT,
     mono_small: HFONT,
 }
 
@@ -222,7 +221,6 @@ impl App {
                 self.fonts.bold,
                 self.fonts.title,
                 self.fonts.h1,
-                self.fonts.mono,
                 self.fonts.mono_small,
             ] {
                 if !f.is_null() {
@@ -243,7 +241,6 @@ impl App {
         self.fonts.bold = mk(10.0, FW_SEMIBOLD, "Segoe UI");
         self.fonts.title = mk(12.0, FW_SEMIBOLD, "Segoe UI");
         self.fonts.h1 = mk(15.0, FW_SEMIBOLD, "Segoe UI");
-        self.fonts.mono = mk(9.5, FW_NORMAL, "Consolas");
         self.fonts.mono_small = mk(8.5, FW_NORMAL, "Consolas");
     }
 
@@ -815,7 +812,7 @@ impl App {
     }
 
     fn copy_rect(&self, g: &Geom) -> Rect {
-        let w = self.s(84.0);
+        let w = self.s(110.0);
         Rect::new(
             g.details.right() - self.s(PAD) - w,
             g.details.y + self.s(9.0),
@@ -1195,16 +1192,15 @@ impl App {
         let graph_w = (lane_w * self.lanes.max(1) as f32).round() as i32 + self.s(10.0);
         let gutter_w = pad + graph_w;
 
-        let hash_x = list.x + gutter_w;
-        let hash_w = self.s(52.0);
-        let chips_x = hash_x + hash_w + self.s(8.0);
         let date_w = self.s(68.0);
         let author_w = self.s(140.0).min(list.w / 5);
         let date_x = list.right() - pad - self.s(14.0) - date_w;
         let author_x = date_x - author_w - self.s(10.0);
-        let chips_w = self.s(150.0).min((author_x - chips_x - self.s(200.0)).max(self.s(60.0)));
-        let subj_x = chips_x + chips_w;
+        let subj_x = list.x + gutter_w + self.s(10.0);
         let subj_w = (author_x - subj_x - self.s(8.0)).max(0);
+        let chips_max = (subj_w as f32 * 0.55)
+            .min(self.s(240.0) as f32)
+            .max(self.s(70.0) as f32) as i32;
 
         // --- заголовок таблицы ---
         p.text(
@@ -1347,21 +1343,13 @@ impl App {
                 p.circle(nx, ym, self.s(3.7) as f32, col);
             }
 
-            // --- хеш ---
-            p.text(
-                &c.short,
-                Rect::new(hash_x, y, hash_w, rr.h),
-                TEXT_FAINT,
-                self.fonts.mono_small,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-
-            // --- метки (ветки/теги) ---
-            let mut chip_x = chips_x;
-            let chips_right = chips_x + chips_w;
+            // --- метки (ветки/теги) прямо перед сообщением ---
+            let mut chip_x = subj_x;
+            let chips_right = subj_x + chips_max;
             let chip_h = self.s(17.0);
-            let mut shown = 0;
+            let mut chips_end = subj_x;
             let mut hidden = 0;
+            let mut shown = 0;
             for chip in &c.chips {
                 let tw = p.text_width(&chip.text, self.fonts.small).min(self.s(130.0));
                 let cw = tw + self.s(21.0);
@@ -1393,7 +1381,8 @@ impl App {
                     self.fonts.small,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                chip_x += cw + self.s(4.0);
+                chips_end = chip_x + cw;
+                chip_x = chips_end + self.s(4.0);
                 shown += 1;
             }
             if hidden > 0 {
@@ -1409,8 +1398,16 @@ impl App {
                         self.fonts.small,
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
                     );
+                    chips_end = chip_x + w2;
                 }
             }
+
+            let subject_x = if chips_end > subj_x {
+                (chips_end + self.s(7.0)).min(author_x)
+            } else {
+                subj_x
+            };
+            let subject_w = (author_x - subject_x - self.s(8.0)).max(0);
 
             // --- сообщение (метка слияния идёт сразу за текстом) ---
             let merge_label = if merge { Some("слияние веток") } else { None };
@@ -1418,11 +1415,11 @@ impl App {
                 .map(|l| p.text_width(l, self.fonts.small))
                 .unwrap_or(0);
             let space = if merge { label_w + self.s(12.0) } else { 0 };
-            let avail = (subj_w - space).max(0);
+            let avail = (subject_w - space).max(0);
             let text_w = (p.text_width(&c.subject, self.fonts.ui) + self.s(2.0)).min(avail);
             p.text(
                 &c.subject,
-                Rect::new(subj_x, y, text_w, rr.h),
+                Rect::new(subject_x, y, text_w, rr.h),
                 TEXT,
                 self.fonts.ui,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1432,7 +1429,7 @@ impl App {
                     p.text(
                         label,
                         Rect::new(
-                            subj_x + text_w + self.s(10.0),
+                            subject_x + text_w + self.s(10.0),
                             y,
                             label_w + self.s(2.0),
                             rr.h,
@@ -1495,7 +1492,7 @@ impl App {
 
         p.text(
             "КОММИТ",
-            Rect::new(x, pane.y + self.s(6.0), (w - self.s(90.0)).max(0), self.s(20.0)),
+            Rect::new(x, pane.y + self.s(6.0), (w - self.s(120.0)).max(0), self.s(20.0)),
             TEXT_FAINT,
             self.fonts.small,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1515,9 +1512,8 @@ impl App {
         };
 
         let subject = c.subject.clone();
-        let hash = c.hash.clone();
+        let short = c.short.clone();
         let author = c.author.clone();
-        let email = c.email.clone();
         let time = c.time;
         let chips = c.chips.clone();
         let lane = lane_color(c.lane);
@@ -1527,7 +1523,7 @@ impl App {
             let copy = self.copy_rect(g);
             let hot = self.hover == Hover::CopyHash;
             p.text(
-                "копировать",
+                "копировать хеш",
                 copy,
                 if hot { ACCENT } else { TEXT_FAINT },
                 self.fonts.small,
@@ -1547,17 +1543,8 @@ impl App {
         p.text(&subject, Rect::new(x, y, content_w, subj_h), TEXT, self.fonts.title, flags);
         y += subj_h + self.s(8.0);
 
-        // хеш
-        p.text(
-            &hash,
-            Rect::new(x, y, content_w, self.s(18.0)),
-            TEXT_DIM,
-            self.fonts.mono_small,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-        y += self.s(20.0);
-
-        // автор и дата
+        // автор, абсолютное время и короткий хеш одной строкой
+        let aw = p.text_width(&author, self.fonts.ui);
         p.text(
             &author,
             Rect::new(x, y, content_w, self.s(18.0)),
@@ -1565,23 +1552,18 @@ impl App {
             self.fonts.ui,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
-        y += self.s(19.0);
-        if !email.is_empty() {
-            p.text(
-                &format!("<{email}>"),
-                Rect::new(x, y, content_w, self.s(17.0)),
-                TEXT_FAINT,
-                self.fonts.small,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            y += self.s(18.0);
-        }
+        let meta = format!("  ·  {}  ·  {}", util::absolute(time), short);
         p.text(
-            &format!("{}  ·  {}", util::absolute(time), util::relative(time)),
-            Rect::new(x, y, content_w, self.s(18.0)),
+            &meta,
+            Rect::new(
+                x + aw + self.s(2.0),
+                y,
+                (content_w - aw - self.s(2.0)).max(0),
+                self.s(18.0),
+            ),
             TEXT_FAINT,
-            self.fonts.small,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            self.fonts.mono_small,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
         y += self.s(22.0);
 
@@ -2091,7 +2073,6 @@ impl App {
                 self.fonts.bold,
                 self.fonts.title,
                 self.fonts.h1,
-                self.fonts.mono,
                 self.fonts.mono_small,
             ] {
                 if !f.is_null() {

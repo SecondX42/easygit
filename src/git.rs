@@ -47,7 +47,6 @@ pub struct Commit {
     pub short: String,
     pub parents: Vec<String>,
     pub author: String,
-    pub email: String,
     pub time: i64,
     pub subject: String,
     pub chips: Vec<Chip>,
@@ -235,7 +234,7 @@ pub fn log(root: &str, spec: Option<&str>, refs: &[RefInfo], limit: usize) -> Re
         "--no-color".into(),
         "--no-show-signature".into(),
         format!("--max-count={limit}"),
-        "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1e".into(),
+        "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e".into(),
     ];
     match spec {
         Some(s) => args.push(s.to_string()),
@@ -262,16 +261,16 @@ pub fn log(root: &str, spec: Option<&str>, refs: &[RefInfo], limit: usize) -> Re
             continue;
         }
         let f: Vec<&str> = rec.split('\u{1f}').collect();
-        if f.len() < 7 {
+        if f.len() < 6 {
             continue;
         }
         let hash = f[0].to_string();
         let parents: Vec<String> = f[1].split_whitespace().map(|s| s.to_string()).collect();
-        let subject = f[6].lines().next().unwrap_or("").to_string();
+        let subject = f[5].lines().next().unwrap_or("").to_string();
 
         let mut chips: Vec<Chip> = Vec::new();
         let mut is_head = false;
-        for part in f[5].split(", ") {
+        for part in f[4].split(", ") {
             let part = part.trim();
             if part.is_empty() {
                 continue;
@@ -310,8 +309,7 @@ pub fn log(root: &str, spec: Option<&str>, refs: &[RefInfo], limit: usize) -> Re
             hash,
             parents,
             author: f[2].to_string(),
-            email: f[3].to_string(),
-            time: f[4].parse().unwrap_or(0),
+            time: f[3].parse().unwrap_or(0),
             subject,
             chips,
             is_head,

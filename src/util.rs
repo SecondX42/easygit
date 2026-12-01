@@ -33,46 +33,6 @@ pub fn plural(n: i64, one: &str, few: &str, many: &str) -> String {
 }
 
 
-/// «5 минут назад», «вчера» и т.п.
-pub fn relative(ts: i64) -> String {
-    let now = now_unix();
-    let d = now - ts;
-    if d < 0 {
-        return "только что".into();
-    }
-    let (n, one, few, many) = if d < 60 {
-        (d, "секунду", "секунды", "секунд")
-    } else if d < 3600 {
-        (d / 60, "минуту", "минуты", "минут")
-    } else if d < 86_400 {
-        (d / 3600, "час", "часа", "часов")
-    } else if d < 86_400 * 30 {
-        (d / 86_400, "день", "дня", "дней")
-    } else if d < 86_400 * 365 {
-        (d / (86_400 * 30), "месяц", "месяца", "месяцев")
-    } else {
-        (d / (86_400 * 365), "год", "года", "лет")
-    };
-    if d < 60 {
-        return "только что".into();
-    }
-    // «2 минуты назад» — родительный падеж после «назад» не нужен: «2 минуты назад»
-    let word = {
-        let a = n % 100;
-        let b = n % 10;
-        if a >= 11 && a <= 14 {
-            many
-        } else if b == 1 {
-            one
-        } else if (2..=4).contains(&b) {
-            few
-        } else {
-            many
-        }
-    };
-    format!("{n} {word} назад")
-}
-
 /// Короткое относительное время для списка: «5 мин», «3 дн».
 pub fn relative_short(ts: i64) -> String {
     let d = now_unix() - ts;
