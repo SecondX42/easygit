@@ -50,6 +50,7 @@ pub struct Commit {
     pub time: i64,
     pub subject: String,
     pub chips: Vec<Chip>,
+    pub is_head: bool,
     // раскладка графа
     pub lane: usize,
     pub above: Vec<usize>,
@@ -267,12 +268,18 @@ pub fn log(root: &str, spec: Option<&str>, refs: &[RefInfo], limit: usize) -> Re
         let subject = f[6].lines().next().unwrap_or("").to_string();
 
         let mut chips: Vec<Chip> = Vec::new();
+        let mut is_head = false;
         for part in f[5].split(", ") {
             let part = part.trim();
-            if part.is_empty() || part == "HEAD" {
+            if part.is_empty() {
+                continue;
+            }
+            if part == "HEAD" {
+                is_head = true;
                 continue;
             }
             if let Some(name) = part.strip_prefix("HEAD -> ") {
+                is_head = true;
                 chips.push(Chip { text: name.to_string(), kind: ChipKind::Local });
                 continue;
             }
@@ -305,6 +312,7 @@ pub fn log(root: &str, spec: Option<&str>, refs: &[RefInfo], limit: usize) -> Re
             time: f[4].parse().unwrap_or(0),
             subject,
             chips,
+            is_head,
             lane: 0,
             above: Vec::new(),
             below: Vec::new(),

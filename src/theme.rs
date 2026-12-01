@@ -63,12 +63,11 @@ pub fn tint(color: u32, bg: u32, alpha: f32) -> u32 {
 // Метрики (логические пиксели при 100% масштабе)
 pub const HEADER_H: f32 = 46.0;
 pub const FOOTER_H: f32 = 24.0;
-pub const ROW_H: f32 = 27.0;
-pub const LANE_W: f32 = 15.0;
-pub const LEFT_W: f32 = 240.0;
-pub const RIGHT_W: f32 = 360.0;
-pub const LEFT_MIN: f32 = 170.0;
-pub const LEFT_MAX: f32 = 460.0;
-pub const RIGHT_MIN: f32 = 260.0;
-pub const RIGHT_MAX: f32 = 680.0;
+pub const ROW_H: f32 = 29.0;
+pub const LANE_W: f32 = 17.0;
+pub const LEFT_W: f32 = 350.0;
+pub const LEFT_MIN: f32 = 270.0;
+pub const LEFT_MAX: f32 = 560.0;
+pub const REFS_MIN: f32 = 140.0;
+pub const DETAILS_MIN: f32 = 200.0;
 pub const PAD: f32 = 12.0;
