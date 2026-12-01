@@ -1,0 +1,453 @@
+//! Минимальные FFI-объявления Win32 / GDI / GDI+.
+//! Внешних крейтов нет: всё, что нужно, объявлено здесь вручную.
+
+#![allow(non_snake_case, non_camel_case_types, dead_code)]
+
+use std::ffi::c_void;
+
+macro_rules! handle {
+    ($name:ident) => {
+        #[repr(transparent)]
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+        pub struct $name(pub isize);
+        unsafe impl Send for $name {}
+        impl $name {
+            pub const NULL: $name = $name(0);
+            pub fn is_null(self) -> bool {
+                self.0 == 0
+            }
+        }
+    };
+}
+
+handle!(HWND);
+handle!(HDC);
+handle!(HINSTANCE);
+handle!(HMODULE);
+handle!(HMENU);
+handle!(HICON);
+handle!(HCURSOR);
+handle!(HBRUSH);
+handle!(HFONT);
+handle!(HBITMAP);
+handle!(HGDIOBJ);
+handle!(HDROP);
+
+pub type WPARAM = usize;
+pub type LPARAM = isize;
+pub type LRESULT = isize;
+pub type UINT = u32;
+pub type DWORD = u32;
+pub type BOOL = i32;
+pub type LONG = i32;
+pub type ATOM = u16;
+pub type LPCWSTR = *const u16;
+pub type LPWSTR = *mut u16;
+pub type LPVOID = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct POINT {
+    pub x: LONG,
+    pub y: LONG,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RECT {
+    pub left: LONG,
+    pub top: LONG,
+    pub right: LONG,
+    pub bottom: LONG,
+}
+
+#[repr(C)]
+pub struct MSG {
+    pub hwnd: HWND,
+    pub message: UINT,
+    pub wParam: WPARAM,
+    pub lParam: LPARAM,
+    pub time: DWORD,
+    pub pt: POINT,
+}
+
+#[repr(C)]
+pub struct WNDCLASSEXW {
+    pub cbSize: UINT,
+    pub style: UINT,
+    pub lpfnWndProc: WNDPROC,
+    pub cbClsExtra: i32,
+    pub cbWndExtra: i32,
+    pub hInstance: HINSTANCE,
+    pub hIcon: HICON,
+    pub hCursor: HCURSOR,
+    pub hbrBackground: HBRUSH,
+    pub lpszMenuName: LPCWSTR,
+    pub lpszClassName: LPCWSTR,
+    pub hIconSm: HICON,
+}
+
+pub type WNDPROC = extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
+
+#[repr(C)]
+#[derive(Default)]
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub fErase: BOOL,
+    pub rcPaint: RECT,
+    pub fRestore: BOOL,
+    pub fIncUpdate: BOOL,
+    pub rgbReserved: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct TRACKMOUSEEVENT {
+    pub cbSize: DWORD,
+    pub dwFlags: DWORD,
+    pub hwndTrack: HWND,
+    pub dwHoverTime: DWORD,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct MINMAXINFO {
+    pub ptReserved: POINT,
+    pub ptMaxSize: POINT,
+    pub ptMaxPosition: POINT,
+    pub ptMinTrackSize: POINT,
+    pub ptMaxTrackSize: POINT,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct FILETIME {
+    pub dwLowDateTime: DWORD,
+    pub dwHighDateTime: DWORD,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct SYSTEMTIME {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
+
+#[repr(C)]
+pub struct BROWSEINFOW {
+    pub hwndOwner: HWND,
+    pub pidlRoot: *mut c_void,
+    pub pszDisplayName: LPWSTR,
+    pub lpszTitle: LPCWSTR,
+    pub ulFlags: UINT,
+    pub lpfn: *mut c_void,
+    pub lParam: LPARAM,
+    pub iImage: i32,
+}
+
+#[repr(C)]
+pub struct ICONINFO {
+    pub fIcon: BOOL,
+    pub xHotspot: DWORD,
+    pub yHotspot: DWORD,
+    pub hbmMask: HBITMAP,
+    pub hbmColor: HBITMAP,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct BITMAPINFOHEADER {
+    pub biSize: u32,
+    pub biWidth: i32,
+    pub biHeight: i32,
+    pub biPlanes: u16,
+    pub biBitCount: u16,
+    pub biCompression: u32,
+    pub biSizeImage: u32,
+    pub biXPelsPerMeter: i32,
+    pub biYPelsPerMeter: i32,
+    pub biClrUsed: u32,
+    pub biClrImportant: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct BITMAPINFO {
+    pub bmiHeader: BITMAPINFOHEADER,
+    pub bmiColors: [u32; 3],
+}
+
+// ---- Сообщения ----
+pub const WM_CREATE: UINT = 0x0001;
+pub const WM_DESTROY: UINT = 0x0002;
+pub const WM_SIZE: UINT = 0x0005;
+pub const WM_PAINT: UINT = 0x000F;
+pub const WM_CLOSE: UINT = 0x0010;
+pub const WM_ERASEBKGND: UINT = 0x0014;
+pub const WM_SETCURSOR: UINT = 0x0020;
+pub const WM_GETMINMAXINFO: UINT = 0x0024;
+pub const WM_KEYDOWN: UINT = 0x0100;
+pub const WM_KEYUP: UINT = 0x0101;
+pub const WM_CHAR: UINT = 0x0102;
+pub const WM_MOUSEMOVE: UINT = 0x0200;
+pub const WM_LBUTTONDOWN: UINT = 0x0201;
+pub const WM_LBUTTONUP: UINT = 0x0202;
+pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
+pub const WM_MOUSEWHEEL: UINT = 0x020A;
+pub const WM_MOUSELEAVE: UINT = 0x02A3;
+pub const WM_DPICHANGED: UINT = 0x02E0;
+pub const WM_DROPFILES: UINT = 0x0233;
+pub const WM_APP: UINT = 0x8000;
+
+// ---- Окно ----
+pub const CS_HREDRAW: UINT = 0x0002;
+pub const CS_VREDRAW: UINT = 0x0001;
+pub const CS_DBLCLKS: UINT = 0x0008;
+pub const WS_OVERLAPPEDWINDOW: UINT = 0x00CF_0000;
+pub const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
+pub const SW_SHOW: i32 = 5;
+pub const GWLP_USERDATA: i32 = -21;
+pub const GWL_STYLE: i32 = -16;
+pub const SM_CXSCREEN: i32 = 0;
+pub const SM_CYSCREEN: i32 = 1;
+pub const TME_LEAVE: DWORD = 2;
+
+// ---- Клавиши ----
+pub const VK_HOME: usize = 0x24;
+pub const VK_END: usize = 0x23;
+pub const VK_UP: usize = 0x26;
+pub const VK_DOWN: usize = 0x28;
+pub const VK_PRIOR: usize = 0x21;
+pub const VK_NEXT: usize = 0x22;
+pub const VK_F5: usize = 0x74;
+pub const VK_ESCAPE: usize = 0x1B;
+
+// ---- Курсоры ----
+pub const IDC_ARROW: usize = 32512;
+pub const IDC_HAND: usize = 32649;
+pub const IDC_SIZEWE: usize = 32644;
+
+// ---- GDI ----
+pub const TRANSPARENT: i32 = 1;
+pub const SRCCOPY: u32 = 0x00CC_0020;
+
+// ---- GDI+ ----
+pub const SMOOTHING_ANTIALIAS: i32 = 4;
+pub const PIXELOFFSET_HALF: i32 = 4;
+pub const FLUSH_SYNC: i32 = 1; // FlushIntentionSync
+pub const UNIT_PIXEL: i32 = 2;
+
+#[repr(C)]
+pub struct GdiplusStartupInput {
+    pub GdiplusVersion: u32,
+    pub DebugEventCallback: *const c_void,
+    pub SuppressBackgroundThread: BOOL,
+    pub SuppressExternalCodecs: BOOL,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn RegisterClassExW(lpWndClass: *const WNDCLASSEXW) -> ATOM;
+    pub fn CreateWindowExW(
+        dwExStyle: DWORD,
+        lpClassName: LPCWSTR,
+        lpWindowName: LPCWSTR,
+        dwStyle: DWORD,
+        X: i32,
+        Y: i32,
+        nWidth: i32,
+        nHeight: i32,
+        hWndParent: HWND,
+        hMenu: HMENU,
+        hInstance: HINSTANCE,
+        lpParam: LPVOID,
+    ) -> HWND;
+    pub fn DefWindowProcW(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT;
+    pub fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
+    pub fn UpdateWindow(hwnd: HWND) -> BOOL;
+    pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: UINT, max: UINT) -> BOOL;
+    pub fn TranslateMessage(msg: *const MSG) -> BOOL;
+    pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+    pub fn PostQuitMessage(code: i32);
+    pub fn PostMessageW(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> BOOL;
+    pub fn DestroyWindow(hwnd: HWND) -> BOOL;
+    pub fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL;
+    pub fn GetClientRect(hwnd: HWND, r: *mut RECT) -> BOOL;
+    pub fn InvalidateRect(hwnd: HWND, r: *const RECT, erase: BOOL) -> BOOL;
+    pub fn LoadCursorW(inst: HINSTANCE, name: LPCWSTR) -> HCURSOR;
+    pub fn SetCursor(cur: HCURSOR) -> HCURSOR;
+    pub fn SetTimer(hwnd: HWND, id: usize, ms: UINT, f: *const c_void) -> usize;
+    pub fn KillTimer(hwnd: HWND, id: usize) -> BOOL;
+    pub fn MessageBoxW(hwnd: HWND, text: LPCWSTR, caption: LPCWSTR, flags: UINT) -> i32;
+    pub fn AdjustWindowRectEx(r: *mut RECT, style: DWORD, menu: BOOL, exstyle: DWORD) -> BOOL;
+    pub fn GetSystemMetrics(idx: i32) -> i32;
+    pub fn SetWindowPos(
+        hwnd: HWND,
+        after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: UINT,
+    ) -> BOOL;
+    pub fn GetCursorPos(p: *mut POINT) -> BOOL;
+    pub fn ScreenToClient(hwnd: HWND, p: *mut POINT) -> BOOL;
+    pub fn ClientToScreen(hwnd: HWND, p: *mut POINT) -> BOOL;
+    pub fn SetCapture(hwnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> BOOL;
+    pub fn GetDpiForWindow(hwnd: HWND) -> u32;
+    pub fn SetFocus(hwnd: HWND) -> HWND;
+    pub fn SetWindowTextW(hwnd: HWND, text: LPCWSTR) -> BOOL;
+    pub fn TrackMouseEvent(t: *mut TRACKMOUSEEVENT) -> BOOL;
+    pub fn OpenClipboard(hwnd: HWND) -> BOOL;
+    pub fn EmptyClipboard() -> BOOL;
+    pub fn SetClipboardData(fmt: UINT, mem: isize) -> isize;
+    pub fn CloseClipboard() -> BOOL;
+    pub fn SetProcessDpiAwarenessContext(ctx: isize) -> BOOL;
+    pub fn SetProcessDPIAware() -> BOOL;
+    pub fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+    pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
+    pub fn SendMessageW(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT;
+    pub fn CreateIconIndirect(info: *const ICONINFO) -> HICON;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetModuleHandleW(name: LPCWSTR) -> HINSTANCE;
+    pub fn GetTickCount64() -> u64;
+    pub fn GlobalAlloc(flags: UINT, bytes: usize) -> isize;
+    pub fn GlobalLock(mem: isize) -> *mut c_void;
+    pub fn GlobalUnlock(mem: isize) -> BOOL;
+    pub fn GlobalFree(mem: isize) -> isize;
+    pub fn SystemTimeToTzSpecificLocalTime(
+        tz: *const c_void,
+        utc: *const SYSTEMTIME,
+        local: *mut SYSTEMTIME,
+    ) -> BOOL;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
+    pub fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> HBITMAP;
+    pub fn CreateBitmap(w: i32, h: i32, planes: UINT, bits: UINT, data: *const c_void) -> HBITMAP;
+    pub fn CreateDIBSection(
+        hdc: HDC,
+        bmi: *const c_void,
+        usage: UINT,
+        bits: *mut *mut c_void,
+        section: isize,
+        offset: DWORD,
+    ) -> HBITMAP;
+    pub fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
+    pub fn DeleteObject(obj: HGDIOBJ) -> BOOL;
+    pub fn DeleteDC(hdc: HDC) -> BOOL;
+    pub fn BitBlt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: u32) -> BOOL;
+    pub fn FillRect(hdc: HDC, r: *const RECT, brush: HBRUSH) -> i32;
+    pub fn CreateSolidBrush(c: u32) -> HBRUSH;
+    pub fn SetTextColor(hdc: HDC, c: u32) -> u32;
+    pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    pub fn CreateFontW(
+        height: i32,
+        width: i32,
+        esc: i32,
+        orient: i32,
+        weight: i32,
+        italic: DWORD,
+        underline: DWORD,
+        strike: DWORD,
+        charset: DWORD,
+        outprec: DWORD,
+        clipprec: DWORD,
+        quality: DWORD,
+        pitch: DWORD,
+        face: LPCWSTR,
+    ) -> HFONT;
+    pub fn DrawTextW(hdc: HDC, text: LPCWSTR, len: i32, r: *mut RECT, flags: UINT) -> i32;
+    pub fn SaveDC(hdc: HDC) -> i32;
+    pub fn RestoreDC(hdc: HDC, saved: i32) -> BOOL;
+    pub fn IntersectClipRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32;
+}
+
+#[link(name = "gdiplus")]
+extern "system" {
+    pub fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: *mut c_void) -> i32;
+    pub fn GdiplusShutdown(token: usize);
+    pub fn GdipCreateFromHDC(hdc: HDC, g: *mut *mut c_void) -> i32;
+    pub fn GdipDeleteGraphics(g: *mut c_void) -> i32;
+    pub fn GdipSetSmoothingMode(g: *mut c_void, mode: i32) -> i32;
+    pub fn GdipSetPixelOffsetMode(g: *mut c_void, mode: i32) -> i32;
+    pub fn GdipFlush(g: *mut c_void, intention: i32) -> i32;
+    pub fn GdipCreateSolidFill(argb: u32, brush: *mut *mut c_void) -> i32;
+    pub fn GdipDeleteBrush(b: *mut c_void) -> i32;
+    pub fn GdipCreatePen1(argb: u32, width: f32, unit: i32, pen: *mut *mut c_void) -> i32;
+    pub fn GdipDeletePen(p: *mut c_void) -> i32;
+    pub fn GdipDrawLine(g: *mut c_void, pen: *mut c_void, x1: f32, y1: f32, x2: f32, y2: f32) -> i32;
+    pub fn GdipDrawBezier(
+        g: *mut c_void,
+        pen: *mut c_void,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        x3: f32,
+        y3: f32,
+        x4: f32,
+        y4: f32,
+    ) -> i32;
+    pub fn GdipFillEllipse(g: *mut c_void, brush: *mut c_void, x: f32, y: f32, w: f32, h: f32) -> i32;
+    pub fn GdipFillRectangle(g: *mut c_void, brush: *mut c_void, x: f32, y: f32, w: f32, h: f32) -> i32;
+    pub fn GdipCreatePath(fill: i32, path: *mut *mut c_void) -> i32;
+    pub fn GdipAddPathArc(path: *mut c_void, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
+    pub fn GdipClosePathFigure(path: *mut c_void) -> i32;
+    pub fn GdipFillPath(g: *mut c_void, brush: *mut c_void, path: *mut c_void) -> i32;
+    pub fn GdipDrawPath(g: *mut c_void, pen: *mut c_void, path: *mut c_void) -> i32;
+    pub fn GdipDeletePath(path: *mut c_void) -> i32;
+    pub fn GdipResetClip(g: *mut c_void) -> i32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    pub fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const c_void, size: u32) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    pub fn SHBrowseForFolderW(bi: *mut BROWSEINFOW) -> *mut c_void;
+    pub fn SHGetPathFromIDListW(pidl: *const c_void, path: LPWSTR) -> BOOL;
+    pub fn DragAcceptFiles(hwnd: HWND, accept: BOOL);
+    pub fn DragQueryFileW(drop: HDROP, index: UINT, file: LPWSTR, len: UINT) -> UINT;
+    pub fn DragFinish(drop: HDROP);
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    pub fn CoTaskMemFree(p: *mut c_void);
+    pub fn OleInitialize(reserved: *mut c_void) -> i32;
+    pub fn OleUninitialize();
+}
+
+// ---- Утилиты ----
+
+pub fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn ptr_lit(id: usize) -> LPCWSTR {
+    id as LPCWSTR
+}
+
+/// COLORREF (0x00BBGGRR) из ARGB (0xAARRGGBB)
+pub fn cref(argb: u32) -> u32 {
+    let r = argb & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = (argb >> 16) & 0xFF;
+    r | (g << 8) | (b << 16)
+}
