@@ -3,6 +3,9 @@
 #
 # Если установленная копия запущена, она закрывается: иначе Windows не даст
 # перезаписать exe. Приложение только читает репозиторий, терять нечего.
+#
+# Заодно обновляет easygit.ico и ссылки Icon в уже созданных ключах меню:
+# после пересборки иконка не должна требовать повторной установки.
 
 $ErrorActionPreference = "Stop"
 
@@ -10,6 +13,26 @@ $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $src = Join-Path $root "dist\easygit.exe"
 $dir = Join-Path $env:LOCALAPPDATA "EasyGit"
 $dest = Join-Path $dir "easygit.exe"
+
+function Update-MenuIcon {
+    $iconSrc = Join-Path $root "assets\easygit.ico"
+    if (-not (Test-Path $iconSrc)) { return }
+    $icon = Join-Path $dir "easygit.ico"
+    Copy-Item $iconSrc $icon -Force
+    $value = "`"$icon`""
+    foreach ($k in @(
+        "HKCU:\Software\Classes\Directory\shell\EasyGit",
+        "HKCU:\Software\Classes\Directory\Background\shell\EasyGit",
+        "HKCU:\Software\Classes\Drive\shell\EasyGit"
+    )) {
+        if (-not (Test-Path $k)) { continue }
+        $cur = $null
+        try { $cur = (Get-ItemProperty -Path $k -Name Icon -ErrorAction Stop).Icon } catch { }
+        if ($cur -ne $value) {
+            Set-ItemProperty -Path $k -Name Icon -Value $value
+        }
+    }
+}
 
 if (-not (Test-Path $dest)) {
     Write-Host "[EasyGit] installed copy not found; run install-context-menu.bat once." -ForegroundColor DarkGray
@@ -24,6 +47,7 @@ $closed = $false
 for ($i = 0; $i -lt 12; $i++) {
     try {
         Copy-Item $src $dest -Force -ErrorAction Stop
+        try { Update-MenuIcon } catch { }
         if ($closed) {
             Write-Host "[EasyGit] installed copy updated (running app was closed)." -ForegroundColor Green
         } else {

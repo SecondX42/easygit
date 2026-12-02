@@ -55,7 +55,7 @@ tools\sync-installed.ps1    обновляет установленную коп
 
 | Ключ (всё в `HKCU`) | Значение | Смысл |
 |---|---|---|
-| `Software\Classes\Directory\shell\EasyGit` | `(default)` = «Открыть в EasyGit», `Icon` = `"<exe>",0` | пункт для папки |
+| `Software\Classes\Directory\shell\EasyGit` | `(default)` = «Открыть в EasyGit», `Icon` = `"<icon>"` | пункт для папки |
 | `...\Directory\shell\EasyGit\command` | `"<exe>" "%1"` | `%1` — выбранная папка |
 | `Software\Classes\Directory\Background\shell\EasyGit` (+`command`) | `"<exe>" "%V"` | пустое место внутри папки; `%V` — текущая папка |
 | `Software\Classes\Drive\shell\EasyGit` (+`command`) | `"<exe>" "%1"` | корень диска |
@@ -63,6 +63,13 @@ tools\sync-installed.ps1    обновляет установленную коп
 
 Почему `HKCU\Software\Classes`, а не `HKLM`: per-user переопределяет системные
 ассоциации, не требует админа, и деинсталляция тривиальна.
+
+Почему иконка — отдельный `.ico`, а не `"<exe>",0`: у exe нет встроенного
+ресурса (иконка окна рисуется в рантайме через `WM_SETICON`), поэтому меню
+показывало бы пустую заглушку. `assets\easygit.ico` генерируется
+`tools\make-icon.ps1`, копируется в `%LOCALAPPDATA%\EasyGit` установщиком, а
+`tools\sync-installed.ps1` обновляет и файл, и значение `Icon` в уже созданных
+ключах — повторная установка после пересборки не нужна.
 
 Почему у папки и фона разные подстановки: для выделенного объекта Explorer даёт
 `%1`, а для фона — `%V`. Перепутать местами = пункт открывает не ту папку
@@ -160,6 +167,7 @@ sparse MSIX + COM DLL, и тогда установка перестаёт бы�
 
 ```
 %LOCALAPPDATA%\EasyGit\easygit.exe               установленная копия
+%LOCALAPPDATA%\EasyGit\easygit.ico               иконка пункта меню
 %LOCALAPPDATA%\EasyGit\uninstall-easygit.bat     обёртка деинсталлятора (ASCII)
 %LOCALAPPDATA%\EasyGit\uninstall-easygit.ps1     копия деинсталлятора
 %APPDATA%\EasyGit\last_repo.txt                  настройка (пишет приложение)

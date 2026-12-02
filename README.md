@@ -53,7 +53,7 @@ install-context-menu.bat
 
 Скрипт (без прав администратора, только `HKCU`):
 
-- копирует `easygit.exe` в `%LOCALAPPDATA%\EasyGit` — путь не сломается, если передвинуть папку проекта;
+- копирует `easygit.exe` и `easygit.ico` в `%LOCALAPPDATA%\EasyGit` — путь не сломается, если передвинуть папку проекта;
 - добавляет пункт **«Открыть в EasyGit»** в контекстное меню папки, пустого места внутри папки и диска;
 - регистрирует `Win+R` → `easygit`.
 
@@ -66,6 +66,7 @@ install-context-menu.bat
 | Где | Что |
 |---|---|
 | `%LOCALAPPDATA%\EasyGit\easygit.exe` | установленная копия — меню работает, даже если папку проекта удалить; `build.bat` обновляет её автоматически |
+| `%LOCALAPPDATA%\EasyGit\easygit.ico` | иконка пункта контекстного меню (у exe нет встроенного ресурса) |
 | `%LOCALAPPDATA%\EasyGit\uninstall-easygit.bat` | деинсталлятор, который остаётся при удалении проекта |
 | `%APPDATA%\EasyGit\` | настройки: последний репозиторий, журнал падения |
 | `HKCU\...\Classes\Directory\shell\EasyGit` | пункт меню для папки |
@@ -119,3 +120,5 @@ uninstall-context-menu.bat
 ## Разработка
 
 `tools/make-demo.ps1` создаёт в `%TEMP%\easygit-demo` демонстрационный репозиторий с ветками, слияниями и тегами.
+
+`tools/make-icon.ps1` пересобирает `assets\easygit.ico` (16–128 px) — иконку пункта меню. После изменений иконки достаточно запустить `build.bat`: установленная копия и запись `Icon` обновятся сами.

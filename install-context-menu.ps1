@@ -23,6 +23,15 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Copy-Item $src (Join-Path $dest "easygit.exe") -Force
 $exe = Join-Path $dest "easygit.exe"
 
+# Иконка для контекстного меню: у exe нет встроенного ресурса, поэтому меню
+# ссылается на отдельный .ico рядом с установленной копией.
+$iconSrc = Join-Path $root "assets\easygit.ico"
+$icon = $exe
+if (Test-Path $iconSrc) {
+    $icon = Join-Path $dest "easygit.ico"
+    Copy-Item $iconSrc $icon -Force
+}
+
 # Копия деинсталлятора кладётся рядом с программой: она останется,
 # даже если папку проекта удалить.
 Copy-Item (Join-Path $root "uninstall-context-menu.ps1") (Join-Path $dest "uninstall-easygit.ps1") -Force
@@ -33,7 +42,7 @@ function Set-Verb([string]$key, [string]$arg) {
     $base = "HKCU:\Software\Classes\$key\shell\EasyGit"
     New-Item -Force -Path $base | Out-Null
     Set-Item -Path $base -Value "Открыть в EasyGit"
-    Set-ItemProperty -Path $base -Name "Icon" -Value "`"$exe`",0"
+    Set-ItemProperty -Path $base -Name "Icon" -Value "`"$icon`""
     New-Item -Force -Path "$base\command" | Out-Null
     Set-Item -Path "$base\command" -Value "`"$exe`" `"$arg`""
 }
