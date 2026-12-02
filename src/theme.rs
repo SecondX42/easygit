@@ -63,12 +63,8 @@ pub fn tint(color: u32, bg: u32, alpha: f32) -> u32 {
 // Метрики (логические пиксели при 100% масштабе)
 pub const HEADER_H: f32 = 46.0;
 pub const FOOTER_H: f32 = 24.0;
-pub const ROW_H: f32 = 29.0;
+pub const ROW_H: f32 = 24.0;
 pub const LANE_W: f32 = 17.0;
-pub const LIST_MIN_H: f32 = 220.0;
-pub const DETAILS_MIN_H: f32 = 220.0;
-/// Доля высоты левой колонки, отданная истории (если пользователь не тянул).
-pub const HISTORY_RATIO: f32 = 0.55;
 /// Diff по умолчанию занимает 60% ширины окна.
 pub const DIFF_W_RATIO: f32 = 0.60;
 pub const DIFF_MIN_W: f32 = 380.0;

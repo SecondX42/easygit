@@ -37,6 +37,7 @@ pub const DT_WORDBREAK: u32 = 0x0010;
 pub const DT_SINGLELINE: u32 = 0x0020;
 pub const DT_NOPREFIX: u32 = 0x0800;
 pub const DT_END_ELLIPSIS: u32 = 0x8000;
+pub const DT_PATH_ELLIPSIS: u32 = 0x4000;
 pub const DT_CALCRECT: u32 = 0x0400;
 
 pub struct Painter {

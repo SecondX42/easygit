@@ -51,15 +51,6 @@ pub fn relative_short(ts: i64) -> String {
     }
 }
 
-/// Локальное время: «12.03.2024, 14:22».
-pub fn absolute(ts: i64) -> String {
-    let st = local_time(ts);
-    format!(
-        "{:02}.{:02}.{}, {:02}:{:02}",
-        st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute
-    )
-}
-
 /// Компактная метка для колонки времени: «12.03 14:22», а для другого года —
 /// «12.03.24» (коммиты годовалой давности редко нужны по минутам).
 pub fn compact_time(ts: i64) -> String {

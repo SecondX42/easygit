@@ -60,9 +60,8 @@ pub struct Commit {
 pub struct FileStat {
     pub path: String,
     pub old_path: Option<String>,
-    pub added: i64,
-    pub removed: i64,
-    pub binary: bool,
+    /// Статус из `git show --name-status`: `A`, `M`, `D`, `R`, `T` и т.п.
+    pub status: char,
 }
 
 #[derive(Clone)]
@@ -359,6 +358,26 @@ pub fn details(root: &str, hash: &str, merge: bool) -> Result<Detail, String> {
     let mut added = 0i64;
     let mut removed = 0i64;
     if !merge {
+        // Статус файла (A/M/D/R…) берём из отдельного вывода: numstat его не даёт.
+        let mut status: HashMap<String, char> = HashMap::new();
+        if let Ok(out) = run(
+            Some(root),
+            &[
+                "-c", "core.quotepath=false", "show", "--name-status", "--format=", "--no-color",
+                "-M", hash,
+            ],
+        ) {
+            for line in decode(&out).lines() {
+                let mut it = line.split('\t');
+                let st = it.next().unwrap_or("").chars().next().unwrap_or('M');
+                let first = it.next().unwrap_or("").trim();
+                let second = it.next().map(|s| s.trim());
+                let key = second.unwrap_or(first);
+                if !key.is_empty() {
+                    status.insert(key.to_string(), st);
+                }
+            }
+        }
         if let Ok(out) = run(
             Some(root),
             &["-c", "core.quotepath=false", "show", "--numstat", "--format=", "--no-color", "-M", hash],
@@ -368,7 +387,6 @@ pub fn details(root: &str, hash: &str, merge: bool) -> Result<Detail, String> {
                 if parts.len() < 3 {
                     continue;
                 }
-                let binary = parts[0] == "-";
                 let a: i64 = parts[0].parse().unwrap_or(0);
                 let d: i64 = parts[1].parse().unwrap_or(0);
                 let (mut path, mut old) = if parts.len() >= 4 {
@@ -383,9 +401,10 @@ pub fn details(root: &str, hash: &str, merge: bool) -> Result<Detail, String> {
                         path = b.trim().to_string();
                     }
                 }
+                let st = status.get(&path).copied().unwrap_or('M');
                 added += a;
                 removed += d;
-                files.push(FileStat { path, old_path: old, added: a, removed: d, binary });
+                files.push(FileStat { path, old_path: old, status: st });
             }
         }
     }

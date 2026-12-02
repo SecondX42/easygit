@@ -166,6 +166,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 0
             }
+            WM_TIMER => {
+                if let Some(a) = get_app(hwnd) {
+                    a.on_timer(wp);
+                }
+                0
+            }
             WM_KEYDOWN => {
                 if let Some(a) = get_app(hwnd) {
                     a.on_key(wp);

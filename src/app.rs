@@ -13,6 +13,9 @@ use std::time::SystemTime;
 
 const LIMIT: usize = 4000;
 const WM_JOB: UINT = WM_APP + 1;
+const TIMER_TOOLTIP: usize = 1;
+/// Задержка перед показом тела коммита (мс).
+const TOOLTIP_DELAY: UINT = 700;
 
 const FW_NORMAL: i32 = 400;
 const FW_SEMIBOLD: i32 = 600;
@@ -56,10 +59,8 @@ enum Hover {
     BtnMax,
     BtnClose,
     BtnDiffClose,
-    SplitH,
     SplitDiff,
     ThumbMain,
-    ThumbDetails,
     ThumbDiff,
     MiniDiff,
     CopyHash,
@@ -68,10 +69,8 @@ enum Hover {
 
 #[derive(Clone, Copy, Debug)]
 enum Drag {
-    SplitH,
     SplitDiff,
     ThumbMain { grab_y: i32, scroll0: f32, thumb_h: i32 },
-    ThumbDetails { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDiff { grab_y: i32, scroll0: f32, thumb_h: i32 },
     MiniDiff,
 }
@@ -79,9 +78,7 @@ enum Drag {
 struct Geom {
     header: Rect,
     footer: Rect,
-    details: Rect,
     center: Rect,
-    split_h: Rect,
     center_head: Rect,
     list: Rect,
     diff: Rect,
@@ -116,9 +113,10 @@ pub struct App {
     error: Option<String>,
 
     scroll: f32,
-    detail_scroll: f32,
-    detail_h: f32,
     file_rects: Vec<Rect>,
+    copy_hash_rect: Rect,
+    /// Полная высота выбранной строки вместе с раскрытым блоком (файлы и тело).
+    expanded_h: f32,
 
     diff: Option<git::Diff>,
     diff_error: Option<String>,
@@ -132,8 +130,6 @@ pub struct App {
     diff_gen: u64,
     /// Прокрутить к первой правке после загрузки diff (файл показан целиком).
     diff_jump: bool,
-    /// 0 — высота истории по умолчанию (доля левой колонки).
-    list_h: f32,
 
     dpi: u32,
     scale: f32,
@@ -156,6 +152,13 @@ pub struct App {
 
     status: String,
     opened_at: Option<SystemTime>,
+
+    /// Длительное наведение на коммит показывает его тело как подсказку.
+    tooltip: Option<String>,
+    tooltip_row: Option<usize>,
+    tooltip_pt: (i32, i32),
+    /// Хеш, для которого подсказка ждёт загрузки деталей.
+    hover_pending: Option<String>,
 }
 
 impl App {
@@ -178,9 +181,9 @@ impl App {
             gen: 0,
             error: None,
             scroll: 0.0,
-            detail_scroll: 0.0,
-            detail_h: 0.0,
             file_rects: Vec::new(),
+            copy_hash_rect: Rect::new(0, 0, 0, 0),
+            expanded_h: 0.0,
             diff: None,
             diff_error: None,
             diff_path: None,
@@ -191,7 +194,6 @@ impl App {
             diff_heights_w: 0,
             diff_gen: 0,
             diff_jump: false,
-            list_h: 0.0,
             dpi,
             scale: dpi as f32 / 96.0,
             cw: 0,
@@ -209,6 +211,10 @@ impl App {
             rx,
             status: String::new(),
             opened_at: None,
+            tooltip: None,
+            tooltip_row: None,
+            tooltip_pt: (0, 0),
+            hover_pending: None,
         };
         app.ensure_fonts();
         app.update_size();
@@ -356,9 +362,16 @@ impl App {
         });
     }
 
+    fn commit_subject(&self, hash: &str) -> String {
+        self.commits
+            .iter()
+            .find(|c| c.hash == hash)
+            .map(|c| c.subject.clone())
+            .unwrap_or_default()
+    }
+
     fn load_detail(&mut self) {
-        self.file_rects.clear();
-        let Some(hash) = self.sel_hash.clone() else { return };
+        self.file_rects.clear();        let Some(hash) = self.sel_hash.clone() else { return };
         if let Some(d) = self.detail_cache.get(&hash) {
             self.detail = Some(d.clone());
             self.loading_detail = false;
@@ -463,6 +476,8 @@ impl App {
                             self.sel = idx;
                             self.sel_hash = self.commits.get(idx).map(|c| c.hash.clone());
                             self.detail = None;
+                            self.expanded_h = self.row_h() + self.s(30.0) as f32;
+                            self.clear_tooltip();
                             self.clamp_scroll();
                             self.ensure_visible();
                             self.load_detail();
@@ -491,19 +506,27 @@ impl App {
                     self.invalidate();
                 }
                 JobResult::Details { hash, res } => {
-                    if Some(&hash) != self.sel_hash.as_ref() {
-                        continue;
-                    }
-                    self.loading_detail = false;
-                    match res {
-                        Ok(d) => {
-                            if self.detail_cache.len() > 400 {
-                                self.detail_cache.clear();
-                            }
-                            self.detail_cache.insert(hash, d.clone());
-                            self.detail = Some(d);
+                    // Детали кешируем всегда: они нужны и раскрытому коммиту, и
+                    // всплывающей подсказке при наведении на другой коммит.
+                    if let Ok(d) = &res {
+                        if self.detail_cache.len() > 400 {
+                            self.detail_cache.clear();
                         }
-                        Err(_) => self.detail = None,
+                        self.detail_cache.insert(hash.clone(), d.clone());
+                    }
+                    if Some(&hash) == self.sel_hash.as_ref() {
+                        self.loading_detail = false;
+                        match res {
+                            Ok(d) => self.detail = Some(d),
+                            Err(_) => self.detail = None,
+                        }
+                    }
+                    if self.hover_pending.as_deref() == Some(hash.as_str()) {
+                        self.hover_pending = None;
+                        if let Some(d) = self.detail_cache.get(&hash) {
+                            let subject = self.commit_subject(&hash);
+                            self.tooltip = tooltip_text(&d.body, &subject);
+                        }
                     }
                     self.invalidate();
                 }
@@ -542,7 +565,11 @@ impl App {
     }
 
     fn max_scroll(&self, view_h: i32) -> f32 {
-        let content = self.commits.len() as f32 * self.row_h();
+        if self.commits.is_empty() {
+            return 0.0;
+        }
+        let extra = (self.expanded_h - self.row_h()).max(0.0);
+        let content = self.commits.len() as f32 * self.row_h() + extra;
         (content - view_h as f32).max(0.0)
     }
 
@@ -568,13 +595,16 @@ impl App {
         if i >= self.commits.len() || i == self.sel && self.detail.is_some() {
             return;
         }
+        self.clear_tooltip();
         if i != self.sel {
             self.clear_diff();
         }
         self.sel = i;
         self.file_rects.clear();
+        self.copy_hash_rect = Rect::new(0, 0, 0, 0);
+        // Пока детали не загрузились, резервируем место под строку «загрузка».
+        self.expanded_h = self.row_h() + self.s(30.0) as f32;
         self.sel_hash = self.commits.get(i).map(|c| c.hash.clone());
-        self.detail_scroll = 0.0;
         self.ensure_visible();
         self.load_detail();
         self.invalidate();
@@ -623,32 +653,12 @@ impl App {
         let btn_close = Rect::new(ctrl_x + ctrl_w * 2, 0, ctrl_w, hh);
 
         let head_h = self.s(30.0);
-        let list_min_h = self.s(LIST_MIN_H);
-        let details_min_h = self.s(DETAILS_MIN_H);
-        let avail_h = (body_h - head_h).max(0);
-        let max_list_h = (avail_h - details_min_h).max(0);
-        let want_list_h = if self.list_h > 0.0 {
-            self.s(self.list_h)
-        } else {
-            (avail_h as f32 * HISTORY_RATIO).round() as i32
-        };
-        let list_h = want_list_h
-            .clamp(list_min_h.min(max_list_h), max_list_h.max(list_min_h))
-            .min(avail_h);
-
         let center_head = Rect::new(center.x, center.y, center.w, head_h);
-        let list = Rect::new(center.x, center.y + head_h, center.w, list_h);
-        let details = Rect::new(
+        let list = Rect::new(
             center.x,
-            list.bottom(),
+            center.y + head_h,
             center.w,
-            (center.h - head_h - list_h).max(0),
-        );
-        let split_h = Rect::new(
-            center.x,
-            details.y - self.s(2.0),
-            center.w,
-            self.s(4.0),
+            (center.h - head_h).max(0),
         );
 
         let diff = Rect::new(center.right(), top, diff_w, body_h);
@@ -678,9 +688,7 @@ impl App {
         Geom {
             header: Rect::new(0, 0, self.cw, hh),
             footer: Rect::new(0, self.ch - fh, self.cw, fh),
-            details,
             center,
-            split_h,
             center_head,
             list,
             diff,
@@ -765,30 +773,8 @@ impl App {
         if g.btn_refresh.contains(x, y) {
             return Hover::BtnRefresh;
         }
-        if g.split_h.contains(x, y) {
-            return Hover::SplitH;
-        }
         if g.diff.h > 0 && g.split_diff.contains(x, y) {
             return Hover::SplitDiff;
-        }
-        // детали коммита и файлы (под историей)
-        if g.details.contains(x, y) {
-            if self.detail.is_some() && self.copy_rect(&g).contains(x, y) {
-                return Hover::CopyHash;
-            }
-            let view = self.details_view(&g);
-            if view.contains(x, y) {
-                if let Some(i) = self.file_rects.iter().position(|r| r.contains(x, y)) {
-                    return Hover::FileRow(i);
-                }
-            }
-            if let Some((_, thumb)) = self.scrollbar(view, self.detail_h, self.detail_scroll) {
-                let zone = Rect::new(view.right() - self.s(14.0), thumb.y, self.s(14.0), thumb.h);
-                if zone.contains(x, y) {
-                    return Hover::ThumbDetails;
-                }
-            }
-            return Hover::None;
         }
         // панель diff
         if g.diff.h > 0 {
@@ -816,33 +802,43 @@ impl App {
                 return Hover::None;
             }
         }
-        // центр
+        // история: раскрытый блок выбранного коммита и сами коммиты
         if g.list.contains(x, y) {
-            let content = self.commits.len() as f32 * self.row_h();
+            if self.copy_hash_rect.contains(x, y) {
+                return Hover::CopyHash;
+            }
+            if let Some(i) = self.file_rects.iter().position(|r| r.contains(x, y)) {
+                return Hover::FileRow(i);
+            }
+            let extra = (self.expanded_h - self.row_h()).max(0.0);
+            let content = self.commits.len() as f32 * self.row_h() + extra;
             if let Some((_, thumb)) = self.scrollbar(g.list, content, self.scroll) {
                 let zone = Rect::new(g.list.right() - self.s(14.0), thumb.y, self.s(14.0), thumb.h);
                 if zone.contains(x, y) {
                     return Hover::ThumbMain;
                 }
             }
-            let idx = ((y - g.list.y) as f32 + self.scroll) / self.row_h();
-            let idx = idx.floor();
-            if idx >= 0.0 && (idx as usize) < self.commits.len() {
+            let cy = (y - g.list.y) as f32 + self.scroll;
+            let row_h = self.row_h();
+            let sel_top = self.sel as f32 * row_h;
+            let sel_end = sel_top + self.expanded_h.max(row_h);
+            let idx: i32 = if cy < sel_top {
+                (cy / row_h).floor() as i32
+            } else if cy < sel_end {
+                if cy < sel_top + row_h {
+                    self.sel as i32
+                } else {
+                    -1
+                }
+            } else {
+                self.sel as i32 + 1 + ((cy - sel_end) / row_h).floor() as i32
+            };
+            if idx >= 0 && (idx as usize) < self.commits.len() {
                 return Hover::Row(idx as usize);
             }
             return Hover::None;
         }
         Hover::None
-    }
-
-    fn copy_rect(&self, g: &Geom) -> Rect {
-        let w = self.s(110.0);
-        Rect::new(
-            g.details.right() - self.s(PAD) - w,
-            g.details.y + self.s(9.0),
-            w,
-            self.s(18.0),
-        )
     }
 }
 
@@ -920,11 +916,11 @@ impl App {
         }
 
         self.draw_center(p, &g);
-        self.draw_details(p, &g);
         self.draw_diff(p, &g);
         self.draw_header(p, &g);
         self.draw_footer(p, &g);
         self.draw_splitters(p, &g);
+        self.draw_tooltip(p);
     }
 
     fn draw_header(&self, p: &mut Painter, g: &Geom) {
@@ -1090,11 +1086,6 @@ impl App {
     }
 
     fn draw_splitters(&self, p: &mut Painter, g: &Geom) {
-        let hot_h = self.hover == Hover::SplitH || matches!(self.drag, Some(Drag::SplitH));
-        p.fill(
-            Rect::new(g.center.x, g.details.y, g.center.w, 1),
-            if hot_h { ACCENT } else { LINE },
-        );
         if g.diff.h > 0 {
             let hot_d = self.hover == Hover::SplitDiff || matches!(self.drag, Some(Drag::SplitDiff));
             p.fill(
@@ -1102,6 +1093,41 @@ impl App {
                 if hot_d { ACCENT } else { LINE },
             );
         }
+    }
+
+    /// Всплывающая подсказка с телом коммита — поверх всего, рядом с курсором.
+    fn draw_tooltip(&self, p: &mut Painter) {
+        let Some(text) = &self.tooltip else { return };
+        let margin = self.s(10.0);
+        let max_w = self.s(430.0).min((self.cw - margin * 2).max(0));
+        if max_w <= self.s(90.0) {
+            return;
+        }
+        let pad = self.s(10.0);
+        let flags = DT_WORDBREAK | DT_NOPREFIX;
+        let text_w = (max_w - pad * 2).max(0);
+        let mut th = p.text_height(text, self.fonts.ui, text_w, flags);
+        let max_h = self.s(340.0);
+        if th > max_h {
+            th = max_h;
+        }
+        let rect = Rect::new(0, 0, max_w, th + pad * 2);
+        let (mx, my) = self.tooltip_pt;
+        let mut x = mx + self.s(16.0);
+        if x + rect.w > self.cw - margin {
+            x = mx - rect.w - self.s(8.0);
+        }
+        x = x.clamp(margin, (self.cw - rect.w - margin).max(margin));
+        let mut y = my + self.s(20.0);
+        if y + rect.h > self.ch - margin {
+            y = my - rect.h - self.s(8.0);
+        }
+        y = y.clamp(margin, (self.ch - rect.h - margin).max(margin));
+
+        let r = Rect::new(x, y, rect.w, rect.h);
+        p.round(r, self.s(6.0) as f32, PANEL_TOP);
+        p.round_stroke(r, self.s(6.0) as f32, 1.0, LINE);
+        p.text(text, r.inset(pad), TEXT_DIM, self.fonts.ui, flags);
     }
 
     fn draw_footer(&self, p: &mut Painter, g: &Geom) {
@@ -1204,7 +1230,7 @@ impl App {
         }
     }
 
-    fn draw_center(&self, p: &mut Painter, g: &Geom) {
+    fn draw_center(&mut self, p: &mut Painter, g: &Geom) {
         p.fill(g.center, PANEL_2);
 
         let list = g.list;
@@ -1312,17 +1338,32 @@ impl App {
                 self.fonts.ui,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
+            self.expanded_h = 0.0;
             return;
         }
 
+        self.file_rects.clear();
+        self.copy_hash_rect = Rect::new(0, 0, 0, 0);
+
         let saved = p.clip(list);
-        let first = (self.scroll / row_h).floor().max(0.0) as usize;
-        let visible = (list.h as f32 / row_h).ceil() as usize + 2;
+        // Раскрытый блок выбранного коммита занимает место в виртуальном списке:
+        // строки ниже него сдвигаются, поэтому позиции считаем с поправкой.
+        let mut extra = (self.expanded_h - row_h).max(0.0);
+        let sel_top = self.sel as f32 * row_h;
+        let sel_end = sel_top + self.expanded_h.max(row_h);
+        let first = if self.scroll < sel_end {
+            ((self.scroll / row_h).floor() as usize).min(self.sel)
+        } else {
+            self.sel + 1 + ((self.scroll - sel_end) / row_h).floor().max(0.0) as usize
+        };
+        let visible = (list.h as f32 / row_h).ceil() as usize + 4;
         let last = (first + visible).min(self.commits.len());
 
         for i in first..last {
             let c = &self.commits[i];
-            let y = list.y + (i as f32 * row_h - self.scroll).round() as i32;
+            let yf = list.y as f32 + i as f32 * row_h + if i > self.sel { extra } else { 0.0 }
+                - self.scroll;
+            let y = yf.round() as i32;
             let rr = Rect::new(list.x, y, list.w, row_h as i32);
             if rr.bottom() < list.y || rr.y > list.bottom() {
                 continue;
@@ -1346,7 +1387,12 @@ impl App {
             if selected {
                 p.round(rr.inset(self.s(2.0)), self.s(6.0) as f32, SEL);
                 p.round(
-                    Rect::new(list.x + self.s(4.0), y + self.s(7.0), self.s(3.0), row_h as i32 - self.s(14.0)),
+                    Rect::new(
+                        list.x + self.s(4.0),
+                        y + self.s(6.0),
+                        self.s(3.0),
+                        (row_h as i32 - self.s(12.0)).max(0),
+                    ),
                     self.s(1.5) as f32,
                     lane,
                 );
@@ -1389,16 +1435,16 @@ impl App {
             let col = lane_color(c.lane);
             let nx = cx(c.lane);
             if c.is_head {
-                p.circle(nx, ym, self.s(7.2) as f32, mix(TEXT, row_bg, 0.30));
-                p.circle(nx, ym, self.s(5.9) as f32, row_bg);
+                p.circle(nx, ym, self.s(6.8) as f32, mix(TEXT, row_bg, 0.30));
+                p.circle(nx, ym, self.s(5.5) as f32, row_bg);
             }
             if merge {
-                p.circle(nx, ym, self.s(5.5) as f32, row_bg);
-                p.circle(nx, ym, self.s(4.4) as f32, col);
-                p.circle(nx, ym, self.s(2.4) as f32, row_bg);
+                p.circle(nx, ym, self.s(5.2) as f32, row_bg);
+                p.circle(nx, ym, self.s(4.1) as f32, col);
+                p.circle(nx, ym, self.s(2.3) as f32, row_bg);
             } else {
-                p.circle(nx, ym, self.s(5.0) as f32, row_bg);
-                p.circle(nx, ym, self.s(3.7) as f32, col);
+                p.circle(nx, ym, self.s(4.7) as f32, row_bg);
+                p.circle(nx, ym, self.s(3.4) as f32, col);
             }
 
             // --- сообщение, затем метки и пометка слияния ---
@@ -1414,7 +1460,7 @@ impl App {
             let subject_end = subj_x + sw;
             let mut suffix_x = subject_end + self.s(8.0);
             let chips_right = hash_x - self.s(8.0);
-            let chip_h = self.s(17.0);
+            let chip_h = self.s(16.0);
             let mut chips_end = subject_end;
             let mut hidden = 0;
             let mut shown = 0;
@@ -1434,7 +1480,7 @@ impl App {
                 p.circle(
                     (cr.x + self.s(7.0)) as f32,
                     (cr.y + cr.h / 2) as f32,
-                    self.s(2.3) as f32,
+                    self.s(2.2) as f32,
                     fg,
                 );
                 p.text(
@@ -1529,12 +1575,23 @@ impl App {
                     DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
+
+            if selected {
+                // Раскрываем выбранный коммит: тело сообщения и список файлов.
+                let h = self.draw_expanded(p, list, y + rr.h, gutter_w);
+                self.expanded_h = row_h + h;
+                extra = h;
+            }
         }
 
         p.unclip(saved);
 
-        // скроллбар
-        let content = self.commits.len() as f32 * row_h;
+        // скроллбар (учитывает раскрытый блок)
+        let content = self.commits.len() as f32 * row_h + extra;
+        let maxs = (content - list.h as f32).max(0.0);
+        if self.scroll > maxs {
+            self.scroll = maxs;
+        }
         if let Some((track, thumb)) = self.scrollbar(list, content, self.scroll) {
             p.round(track, self.s(3.0) as f32, mix(SCROLL_THUMB, PANEL_2, 0.5));
             let hot = self.hover == Hover::ThumbMain;
@@ -1542,217 +1599,147 @@ impl App {
         }
     }
 
-    fn details_view(&self, g: &Geom) -> Rect {
-        let top = g.details.y + self.s(28.0);
-        Rect::new(
-            g.details.x,
-            top,
-            g.details.w,
-            (g.details.bottom() - self.s(4.0) - top).max(0),
-        )
-    }
-
-    fn draw_details(&mut self, p: &mut Painter, g: &Geom) {
-        self.file_rects.clear();
-        let pane = g.details;
-        if pane.h <= 0 {
-            return;
+    /// Раскрытый блок выбранного коммита под его строкой: файлы со статусом,
+    /// именем и приглушённым путём справа. Тело сообщения показывается отдельно —
+    /// всплывающей подсказкой при длительном наведении. Возвращает высоту блока
+    /// без самой строки (её высота — `row_h`).
+    fn draw_expanded(&mut self, p: &mut Painter, list: Rect, top: i32, gutter_w: i32) -> f32 {
+        if self.commits.get(self.sel).is_none() {
+            return 0.0;
         }
-        p.fill(pane, PANEL);
-
         let pad = self.s(PAD);
-        let x = pane.x + pad;
-        let w = (pane.w - pad * 2).max(0);
-
-        p.text(
-            "КОММИТ",
-            Rect::new(x, pane.y + self.s(6.0), (w - self.s(120.0)).max(0), self.s(20.0)),
-            TEXT_FAINT,
-            self.fonts.small,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-
-        let Some(c) = self.commits.get(self.sel) else {
-            p.text(
-                "Выберите коммит",
-                Rect::new(x, pane.y, w, pane.h),
-                TEXT_FAINT,
-                self.fonts.ui,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-            self.detail_h = 0.0;
-            self.detail_scroll = 0.0;
-            return;
-        };
-
-        let subject = c.subject.clone();
-        let short = c.short.clone();
-        let author = c.author.clone();
-        let time = c.time;
-        let chips = c.chips.clone();
-        let lane = lane_color(c.lane);
-        let is_merge = c.parents.len() > 1;
-
-        if self.detail.is_some() {
-            let copy = self.copy_rect(g);
-            let hot = self.hover == Hover::CopyHash;
-            p.text(
-                "копировать хеш",
-                copy,
-                if hot { ACCENT } else { TEXT_FAINT },
-                self.fonts.small,
-                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
+        let x = list.x + gutter_w + self.s(10.0);
+        let right = list.right() - pad - self.s(14.0);
+        let w = (right - x).max(0);
+        if w <= 0 {
+            return 0.0;
         }
-
-        let view = self.details_view(g);
-        let saved = p.clip(view);
-        let mut y = view.y - self.detail_scroll.round() as i32;
-
-        let content_w = (w - self.s(12.0)).max(0);
         let flags = DT_WORDBREAK | DT_NOPREFIX;
 
-        // заголовок
-        let subj_h = p.text_height(&subject, self.fonts.title, content_w, flags).max(self.s(20.0));
-        p.text(&subject, Rect::new(x, y, content_w, subj_h), TEXT, self.fonts.title, flags);
-        y += subj_h + self.s(8.0);
+        let detail = self.detail.clone();
+        let merge = detail.as_ref().map(|d| d.merge).unwrap_or(false);
+        let nfiles = detail.as_ref().map(|d| d.files.len()).unwrap_or(0);
 
-        // автор, абсолютное время и короткий хеш одной строкой
-        let aw = p.text_width(&author, self.fonts.ui);
-        p.text(
-            &author,
-            Rect::new(x, y, content_w, self.s(18.0)),
-            TEXT,
-            self.fonts.ui,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-        let meta = format!("  ·  {}  ·  {}", util::absolute(time), short);
-        p.text(
-            &meta,
-            Rect::new(
-                x + aw + self.s(2.0),
-                y,
-                (content_w - aw - self.s(2.0)).max(0),
-                self.s(18.0),
-            ),
-            TEXT_FAINT,
-            self.fonts.mono_small,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-        y += self.s(22.0);
+        let file_row_h = self.s(22.0);
+        let line_h = self.s(18.0);
 
-        // метки с переносом строк (панель узкая)
-        if !chips.is_empty() {
-            let chip_h = self.s(18.0);
-            let mut cx = x;
-            for chip in &chips {
-                let tw = p.text_width(&chip.text, self.fonts.small);
-                let cw = tw + self.s(22.0);
-                if cx + cw > x + content_w && cx > x {
-                    cx = x;
-                    y += chip_h + self.s(4.0);
-                }
-                let (bg, fg) = match chip.kind {
-                    ChipKind::Local | ChipKind::Remote => (tint(lane, PANEL, 0.18), lane),
-                    ChipKind::Tag => (tint(YELLOW, PANEL, 0.16), YELLOW),
-                };
-                let cr = Rect::new(cx, y, cw, chip_h);
-                p.round(cr, self.s(4.0) as f32, bg);
-                p.circle(
-                    (cr.x + self.s(7.0)) as f32,
-                    (cr.y + cr.h / 2) as f32,
-                    self.s(2.3) as f32,
-                    fg,
-                );
-                p.text(
-                    &chip.text,
-                    Rect::new(cr.x + self.s(12.0), cr.y, (cr.w - self.s(16.0)).max(0), cr.h),
-                    fg,
-                    self.fonts.small,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-                cx += cw + self.s(5.0);
-            }
-            y += chip_h + self.s(10.0);
-        }
-
-        p.fill(Rect::new(x, y, content_w, 1), LINE_SOFT);
-        y += self.s(10.0);
-
-        // тело сообщения
-        if let Some(d) = &self.detail {
-            let body = strip_subject(&d.body, &subject);
-            if !body.is_empty() {
-                let bh = p.text_height(&body, self.fonts.ui, content_w, flags);
-                p.text(&body, Rect::new(x, y, content_w, bh), TEXT_DIM, self.fonts.ui, flags);
-                y += bh + self.s(12.0);
-            }
-        } else if self.loading_detail {
-            p.text(
-                "загрузка деталей…",
-                Rect::new(x, y, content_w, self.s(20.0)),
-                TEXT_FAINT,
-                self.fonts.small,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-            y += self.s(24.0);
-        }
-
-        p.fill(Rect::new(x, y, content_w, 1), LINE_SOFT);
-        y += self.s(10.0);
-
-        let nfiles = self.detail.as_ref().map(|d| d.files.len()).unwrap_or(0);
-        let title = if is_merge && self.detail.is_some() {
-            "ИЗМЕНЕНИЯ  ·  слияние".to_string()
-        } else {
-            format!(
-                "ИЗМЕНЕНИЯ  ·  {}",
-                util::plural(nfiles as i64, "файл", "файла", "файлов")
-            )
-        };
-        p.text(
-            &title,
-            Rect::new(x, y, content_w, self.s(18.0)),
-            TEXT_FAINT,
-            self.fonts.small,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-        if let Some(d) = &self.detail {
-            if !d.merge {
+        // Статистика и ссылка «копировать хеш» делят нижнюю строку блока.
+        let copy_w = p.text_width("копировать хеш", self.fonts.small) + self.s(4.0);
+        let (add, rem, rw, aw) = match &detail {
+            Some(d) if !merge => {
                 let add = format!("+{}", d.added);
                 let rem = format!("−{}", d.removed);
                 let rw = p.text_width(&rem, self.fonts.small);
+                let aw = p.text_width(&add, self.fonts.small);
+                (Some(add), Some(rem), rw, aw)
+            }
+            _ => (None, None, 0, 0),
+        };
+        let stats_w = if rem.is_some() {
+            rw + self.s(10.0) + aw
+        } else {
+            0
+        };
+        let link_right = right - stats_w - if stats_w > 0 { self.s(12.0) } else { 0 };
+        let msg_w = (link_right - x - self.s(10.0)).max(0);
+
+        let files_h = if detail.is_none() {
+            line_h
+        } else if merge {
+            p.text_height(
+                "Слияние: комбинированный diff не показывается",
+                self.fonts.small,
+                msg_w,
+                flags,
+            )
+        } else if nfiles == 0 {
+            line_h
+        } else {
+            line_h + self.s(4.0) + nfiles as i32 * file_row_h
+        };
+        let total_h = self.s(6.0) + files_h + self.s(8.0);
+
+        // фон раскрытого блока
+        p.fill(
+            Rect::new(list.x + self.s(2.0), top, (list.w - self.s(4.0)).max(0), total_h),
+            mix(PANEL_2, SEL, 0.55),
+        );
+
+        let mut y = top + self.s(6.0);
+        let copy_rect = Rect::new(link_right - copy_w, y, copy_w, line_h);
+        self.copy_hash_rect = copy_rect;
+        let hot_copy = self.hover == Hover::CopyHash;
+        p.text(
+            "копировать хеш",
+            copy_rect,
+            if hot_copy { ACCENT } else { TEXT_FAINT },
+            self.fonts.small,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+
+        match &detail {
+            None => {
+                let msg = if self.loading_detail { "загрузка деталей…" } else { "нет данных" };
                 p.text(
-                    &rem,
-                    Rect::new(x, y, content_w, self.s(18.0)),
-                    if d.removed > 0 { RED } else { TEXT_FAINT },
+                    msg,
+                    Rect::new(x, y, msg_w, line_h),
+                    TEXT_FAINT,
                     self.fonts.small,
-                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
-                p.text(
-                    &add,
-                    Rect::new(x, y, (content_w - rw - self.s(8.0)).max(0), self.s(18.0)),
-                    if d.added > 0 { GREEN } else { TEXT_FAINT },
-                    self.fonts.small,
-                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
                 );
             }
-        }
-        y += self.s(22.0);
+            Some(d) if merge => {
+                p.text(
+                    "Слияние: комбинированный diff не показывается",
+                    Rect::new(x, y, msg_w, files_h),
+                    TEXT_FAINT,
+                    self.fonts.small,
+                    flags,
+                );
+            }
+            Some(d) => {
+                let title = format!(
+                    "ИЗМЕНЕНИЯ  ·  {}",
+                    util::plural(d.files.len() as i64, "файл", "файла", "файлов")
+                );
+                p.text(
+                    &title,
+                    Rect::new(x, y, (copy_rect.x - x - self.s(8.0)).max(0), line_h),
+                    TEXT_FAINT,
+                    self.fonts.small,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+                if let (Some(add), Some(rem)) = (&add, &rem) {
+                    p.text(
+                        rem,
+                        Rect::new(right - rw, y, rw + 1, line_h),
+                        if d.removed > 0 { RED } else { TEXT_FAINT },
+                        self.fonts.small,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                    p.text(
+                        add,
+                        Rect::new(right - rw - self.s(10.0) - aw, y, aw + 1, line_h),
+                        if d.added > 0 { GREEN } else { TEXT_FAINT },
+                        self.fonts.small,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                }
+                y += line_h + self.s(4.0);
 
-        if let Some(d) = &self.detail {
-            let merge = d.merge;
-            let files = d.files.clone();
-            if merge {
-                let msg = "Слияние: комбинированный diff не показывается";
-                let mh = p.text_height(msg, self.fonts.small, content_w, flags);
-                p.text(msg, Rect::new(x, y, content_w, mh), TEXT_FAINT, self.fonts.small, flags);
-                y += mh;
-            } else {
-                let empty = files.is_empty();
-                let row_h = self.s(21.0);
+                if d.files.is_empty() {
+                    p.text(
+                        "Пустой коммит",
+                        Rect::new(x, y, w, line_h),
+                        TEXT_FAINT,
+                        self.fonts.small,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                }
+
+                let files = d.files.clone();
                 for (fi, f) in files.iter().enumerate() {
-                    let rr = Rect::new(x, y, content_w, row_h);
+                    let rr = Rect::new(x, y, w, file_row_h);
                     self.file_rects.push(rr);
                     let selected = self.diff_path.as_deref() == Some(f.path.as_str());
                     if selected {
@@ -1760,75 +1747,49 @@ impl App {
                     } else if self.hover == Hover::FileRow(fi) {
                         p.round(rr, self.s(4.0) as f32, HOVER);
                     }
-                    let name = if let Some(old) = &f.old_path {
-                        format!("{old} → {}", f.path)
-                    } else {
-                        f.path.clone()
-                    };
+
+                    // буква статуса, как в VS Code Source Control
+                    let (sc, letter) = status_style(f.status);
+                    let bw = self.s(16.0);
+                    let badge = Rect::new(x + self.s(2.0), y + (file_row_h - bw) / 2, bw, bw);
+                    p.round(badge, self.s(3.0) as f32, tint(sc, PANEL, 0.18));
+                    p.text(
+                        &letter.to_string(),
+                        badge,
+                        sc,
+                        self.fonts.mono_small,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+
+                    let name = file_name(&f.path);
+                    let nx = badge.right() + self.s(8.0);
+                    let name_w = (p.text_width(&name, self.fonts.ui) + self.s(2.0))
+                        .min((w * 3 / 5).max(0));
                     p.text(
                         &name,
-                        Rect::new(x, y, (content_w - self.s(76.0)).max(0), row_h),
+                        Rect::new(nx, y, name_w, file_row_h),
                         if selected { TEXT } else { TEXT_DIM },
-                        self.fonts.small,
+                        self.fonts.ui,
                         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
-                    if f.binary {
+
+                    let dir = dir_path(&f.path);
+                    if !dir.is_empty() {
+                        let px = nx + name_w + self.s(8.0);
                         p.text(
-                            "bin",
-                            Rect::new(x, y, content_w, row_h),
+                            dir,
+                            Rect::new(px, y, (right - px).max(0), file_row_h),
                             TEXT_FAINT,
                             self.fonts.small,
-                            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                        );
-                    } else {
-                        let rem = format!("−{}", f.removed);
-                        let add = format!("+{}", f.added);
-                        let rw2 = p.text_width(&rem, self.fonts.small);
-                        p.text(
-                            &rem,
-                            Rect::new(x, y, content_w, row_h),
-                            if f.removed > 0 { RED } else { TEXT_FAINT },
-                            self.fonts.small,
-                            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                        );
-                        p.text(
-                            &add,
-                            Rect::new(x, y, (content_w - rw2 - self.s(8.0)).max(0), row_h),
-                            if f.added > 0 { GREEN } else { TEXT_FAINT },
-                            self.fonts.small,
-                            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS | DT_NOPREFIX,
                         );
                     }
-                    y += row_h;
-                }
-                if empty && !self.loading_detail {
-                    p.text(
-                        "Пустой коммит",
-                        Rect::new(x, y, content_w, self.s(18.0)),
-                        TEXT_FAINT,
-                        self.fonts.small,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                    );
-                    y += self.s(20.0);
+                    y += file_row_h;
                 }
             }
         }
 
-        p.unclip(saved);
-
-        // высота содержимого для прокрутки
-        let content_bottom = y + self.detail_scroll.round() as i32;
-        self.detail_h = (content_bottom - view.y + self.s(4.0)).max(0) as f32;
-        let max_scroll = (self.detail_h - view.h as f32).max(0.0);
-        if self.detail_scroll > max_scroll {
-            self.detail_scroll = max_scroll;
-        }
-
-        if let Some((track, thumb)) = self.scrollbar(view, self.detail_h, self.detail_scroll) {
-            let hot = self.hover == Hover::ThumbDetails;
-            p.round(track, self.s(3.0) as f32, mix(SCROLL_THUMB, PANEL, 0.55));
-            p.round(thumb, self.s(3.0) as f32, if hot { SCROLL_THUMB_HOVER } else { SCROLL_THUMB });
-        }
+        total_h as f32
     }
 
     fn ensure_diff_heights(&mut self, p: &mut Painter, text_w: i32) {
@@ -1964,7 +1925,7 @@ impl App {
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             p.text(
-                "Выберите файл в блоке «Изменения» под историей",
+                "Выберите файл в раскрытом коммите слева",
                 Rect::new(
                     body.x,
                     body.y + body.h / 2 - self.s(4.0),
@@ -2215,9 +2176,40 @@ fn strip_subject(body: &str, subject: &str) -> String {
     }
 }
 
-/// Имя файла без каталогов — для шапки diff.
+/// Тело коммита без первой строки (subject) — для всплывающей подсказки.
+fn tooltip_text(body: &str, subject: &str) -> Option<String> {
+    let text = strip_subject(body, subject);
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Имя файла без каталогов — для шапки diff и списка файлов.
 fn file_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+}
+
+/// Каталог файла без имени — приглушённая правая колонка в списке файлов.
+fn dir_path(path: &str) -> &str {
+    match path.rfind(['/', '\\']) {
+        Some(i) => &path[..i],
+        None => "",
+    }
+}
+
+/// Буква статуса как в VS Code Source Control и её цвет.
+fn status_style(st: char) -> (u32, char) {
+    match st {
+        'A' => (GREEN, 'A'),
+        'D' => (RED, 'D'),
+        'R' => (ACCENT, 'R'),
+        'C' => (ACCENT, 'C'),
+        'U' | 'T' => (YELLOW, st),
+        _ => (YELLOW, 'M'),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2239,7 +2231,65 @@ impl App {
         self.invalidate();
     }
 
+    /// Скрыть подсказку и снять таймер длительного наведения.
+    fn clear_tooltip(&mut self) {
+        self.tooltip = None;
+        self.tooltip_row = None;
+        self.hover_pending = None;
+        unsafe {
+            KillTimer(self.hwnd, TIMER_TOOLTIP);
+        }
+    }
+
+    fn arm_tooltip(&mut self, i: usize, x: i32, y: i32) {
+        self.tooltip = None;
+        self.hover_pending = None;
+        self.tooltip_row = Some(i);
+        self.tooltip_pt = (x, y);
+        unsafe {
+            SetTimer(self.hwnd, TIMER_TOOLTIP, TOOLTIP_DELAY, std::ptr::null());
+        }
+    }
+
+    /// Сработал таймер длительного наведения: показать тело коммита.
+    pub fn on_timer(&mut self, id: usize) {
+        if id != TIMER_TOOLTIP {
+            return;
+        }
+        unsafe {
+            KillTimer(self.hwnd, TIMER_TOOLTIP);
+        }
+        let Some(i) = self.tooltip_row else { return };
+        if self.hover != Hover::Row(i) {
+            return;
+        }
+        let Some(c) = self.commits.get(i) else { return };
+        let hash = c.hash.clone();
+        let subject = c.subject.clone();
+        let merge = c.parents.len() > 1;
+        if let Some(d) = self.detail_cache.get(&hash) {
+            self.tooltip = tooltip_text(&d.body, &subject);
+            self.invalidate();
+            return;
+        }
+        // Детали уже грузятся для выбранного коммита — дождёмся их.
+        if Some(&hash) == self.sel_hash.as_ref() && self.loading_detail {
+            return;
+        }
+        if self.hover_pending.as_deref() == Some(hash.as_str()) {
+            return;
+        }
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        self.hover_pending = Some(hash.clone());
+        self.spawn_job(move || JobResult::Details {
+            res: git::details(&root, &hash, merge),
+            hash,
+        });
+    }
+
     pub fn on_mouse_down(&mut self, x: i32, y: i32) {
+        self.clear_tooltip();
         let g = self.geom();
         let hit = self.hit_test(x, y);
         match hit {
@@ -2258,12 +2308,6 @@ impl App {
             Hover::BtnClose => unsafe {
                 let _ = PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             },
-            Hover::SplitH => {
-                self.drag = Some(Drag::SplitH);
-                unsafe {
-                    SetCapture(self.hwnd);
-                }
-            }
             Hover::Row(i) => self.select(i),
             Hover::BtnDiffClose => self.clear_diff(),
             Hover::FileRow(i) => {
@@ -2300,24 +2344,12 @@ impl App {
                 }
             }
             Hover::ThumbMain => {
-                let content = self.commits.len() as f32 * self.row_h();
+                let content = self.commits.len() as f32 * self.row_h()
+                    + (self.expanded_h - self.row_h()).max(0.0);
                 if let Some((_, thumb)) = self.scrollbar(g.list, content, self.scroll) {
                     self.drag = Some(Drag::ThumbMain {
                         grab_y: y,
                         scroll0: self.scroll,
-                        thumb_h: thumb.h,
-                    });
-                    unsafe {
-                        SetCapture(self.hwnd);
-                    }
-                }
-            }
-            Hover::ThumbDetails => {
-                let view = self.details_view(&g);
-                if let Some((_, thumb)) = self.scrollbar(view, self.detail_h, self.detail_scroll) {
-                    self.drag = Some(Drag::ThumbDetails {
-                        grab_y: y,
-                        scroll0: self.detail_scroll,
                         thumb_h: thumb.h,
                     });
                     unsafe {
@@ -2345,38 +2377,19 @@ impl App {
         if let Some(d) = self.drag {
             let g = self.geom();
             match d {
-                Drag::SplitH => {
-                    let logical =
-                        (y - self.s(HEADER_H) - self.s(30.0)) as f32 / self.scale;
-                    let body = (self.ch as f32
-                        - self.s(HEADER_H) as f32
-                        - self.s(FOOTER_H) as f32)
-                        / self.scale;
-                    let max = (body - 30.0 - DETAILS_MIN_H).max(LIST_MIN_H);
-                    self.list_h = logical.clamp(LIST_MIN_H, max);
-                    self.clamp_scroll();
-                }
                 Drag::SplitDiff => {
                     let logical = (self.cw - x) as f32 / self.scale;
                     let max = (self.cw as f32 / self.scale - LEFT_MIN_W).max(DIFF_MIN_W);
                     self.diff_w = logical.clamp(DIFF_MIN_W, max);
                 }
                 Drag::ThumbMain { grab_y, scroll0, thumb_h } => {
-                    let content = self.commits.len() as f32 * self.row_h();
+                    let content = self.commits.len() as f32 * self.row_h()
+                        + (self.expanded_h - self.row_h()).max(0.0);
                     if let Some((track, _)) = self.scrollbar(g.list, content, self.scroll) {
                         let range = (track.h - thumb_h).max(1) as f32;
                         let maxs = (content - g.list.h as f32).max(0.0);
                         let dy = (y - grab_y) as f32;
                         self.scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
-                    }
-                }
-                Drag::ThumbDetails { grab_y, scroll0, thumb_h } => {
-                    let view = self.details_view(&g);
-                    if let Some((track, _)) = self.scrollbar(view, self.detail_h, self.detail_scroll) {
-                        let range = (track.h - thumb_h).max(1) as f32;
-                        let maxs = (self.detail_h - view.h as f32).max(0.0);
-                        let dy = (y - grab_y) as f32;
-                        self.detail_scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
                     }
                 }
                 Drag::ThumbDiff { grab_y, scroll0, thumb_h } => {
@@ -2397,7 +2410,16 @@ impl App {
         let h = self.hit_test(x, y);
         if h != self.hover {
             self.hover = h;
+            self.clear_tooltip();
+            if let Hover::Row(i) = h {
+                self.arm_tooltip(i, x, y);
+            }
             self.invalidate();
+        } else if self.tooltip_row.is_some() {
+            self.tooltip_pt = (x, y);
+            if self.tooltip.is_some() {
+                self.invalidate();
+            }
         }
         if !self.tracking {
             let mut t = TRACKMOUSEEVENT {
@@ -2415,6 +2437,7 @@ impl App {
 
     pub fn on_mouse_leave(&mut self) {
         self.tracking = false;
+        self.clear_tooltip();
         if self.hover != Hover::None {
             self.hover = Hover::None;
             self.invalidate();
@@ -2422,13 +2445,10 @@ impl App {
     }
 
     pub fn on_wheel(&mut self, x: i32, y: i32, delta: i32) {
+        self.clear_tooltip();
         let g = self.geom();
         let step = self.row_h() * 3.0 * (delta as f32 / 120.0);
-        if g.details.contains(x, y) {
-            let view = self.details_view(&g);
-            let max = (self.detail_h - view.h as f32).max(0.0);
-            self.detail_scroll = (self.detail_scroll - step).clamp(0.0, max);
-        } else if g.diff.h > 0 && g.diff.contains(x, y) {
+        if g.diff.h > 0 && g.diff.contains(x, y) {
             let max = (self.diff_content_h() - g.diff_body.h as f32).max(0.0);
             self.diff_scroll = (self.diff_scroll - step).clamp(0.0, max);
         } else if g.list.contains(x, y) || g.center.contains(x, y) {
@@ -2475,7 +2495,6 @@ impl App {
 
     pub fn cursor_kind(&self) -> usize {
         match self.hover {
-            Hover::SplitH => IDC_SIZENS,
             Hover::SplitDiff => IDC_SIZEWE,
             Hover::BtnOpen
             | Hover::BtnRefresh
@@ -2595,3 +2614,4 @@ impl App {
         }
     }
 }
+
