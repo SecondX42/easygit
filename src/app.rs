@@ -59,7 +59,7 @@ enum Hover {
     BtnClose,
     BtnDiffClose,
     SplitL,
-    SplitH,
+    SplitDetails,
     SplitDiff,
     ThumbMain,
     ThumbRefs,
@@ -72,7 +72,7 @@ enum Hover {
 #[derive(Clone, Copy, Debug)]
 enum Drag {
     SplitL,
-    SplitH,
+    SplitDetails,
     SplitDiff,
     ThumbMain { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbRefs { grab_y: i32, scroll0: f32, thumb_h: i32 },
@@ -88,7 +88,7 @@ struct Geom {
     details: Rect,
     center: Rect,
     split_l: Rect,
-    split_h: Rect,
+    split_details: Rect,
     center_head: Rect,
     list: Rect,
     diff: Rect,
@@ -162,8 +162,7 @@ pub struct App {
     diff_heights_w: i32,
     diff_gen: u64,
     left_w: f32,
-    refs_h: f32,
-    refs_fit: bool,
+    details_w: f32,
 
     dpi: u32,
     scale: f32,
@@ -226,8 +225,7 @@ impl App {
             diff_heights_w: 0,
             diff_gen: 0,
             left_w: LEFT_W,
-            refs_h: 320.0,
-            refs_fit: true,
+            details_w: DETAILS_W,
             dpi,
             scale: dpi as f32 / 96.0,
             cw: 0,
@@ -492,7 +490,6 @@ impl App {
                                 .map(|(i, c)| (c.hash.clone(), i))
                                 .collect();
                             self.lanes = ok.lanes;
-                            self.fit_refs_pane();
 
                             // сохраняем выбор, если коммит остался в списке
                             let mut idx = 0;
@@ -665,14 +662,7 @@ impl App {
 
         let lw = self.s(self.left_w).clamp(self.s(LEFT_MIN), self.s(LEFT_MAX));
         let left = Rect::new(0, top, lw, body_h);
-
-        let min_refs = self.s(REFS_MIN);
-        let min_details = self.s(DETAILS_MIN);
-        let max_refs = (body_h - min_details).max(min_refs);
-        let refs_h = self.s(self.refs_h).clamp(min_refs.min(max_refs), max_refs);
-        let refs = Rect::new(0, top, lw, refs_h);
-        let details = Rect::new(0, top + refs_h, lw, (body_h - refs_h).max(0));
-
+        let refs = left;
         let center = Rect::new(lw, top, (self.cw - lw).max(0), body_h);
 
         let btn_h = self.s(28.0);
@@ -693,65 +683,82 @@ impl App {
         let btn_close = Rect::new(ctrl_x + ctrl_w * 2, 0, ctrl_w, hh);
 
         let head_h = self.s(30.0);
-        // Diff по умолчанию справа на всю высоту. Если окно узкое — падаем
-        // обратно на нижнюю панель, чтобы история не сжималась до нечитаемой.
+        let details_min = self.s(DETAILS_MIN_W);
+        let list_min = self.s(LIST_MIN_W);
+        let diff_min = self.s(DIFF_MIN_W);
+
+        // Справа от истории всегда идут детали коммита с файлами, а diff —
+        // правее них. На узком окне diff уходит вниз, детали остаются справа.
         let side = self.diff_open && center.w >= self.s(DIFF_SIDE_MIN);
         let bottom = self.diff_open
             && !side
             && (center.h - head_h) > self.s(DIFF_MIN + 60.0);
 
-        let diff_min_w = self.s(DIFF_MIN_W);
-        let mut diff_w = 0;
-        let mut diff_h = 0;
-        let mut center_head = Rect::new(center.x, center.y, center.w, head_h);
-        let mut list = Rect::new(
-            center.x,
-            center.y + head_h,
-            center.w,
-            (center.h - head_h).max(0),
-        );
+        let reserve = if side { list_min + diff_min } else { list_min };
+        let max_details = (center.w - reserve).max(details_min);
+        let details_w = self
+            .s(self.details_w)
+            .clamp(details_min, max_details)
+            .min(center.w);
 
+        let mut diff_w = 0;
         if side {
-            let max_w = (center.w - self.s(LIST_MIN_W)).max(diff_min_w);
+            let avail = (center.w - details_w).max(0);
+            let max_diff = (avail - list_min).max(diff_min);
             let want = if self.diff_w > 0.0 {
                 self.s(self.diff_w)
             } else {
-                ((center.w as f32 * DIFF_W_RATIO).round() as i32)
-                    .clamp(diff_min_w, self.s(DIFF_MAX_W))
+                ((avail as f32 * DIFF_W_RATIO).round() as i32)
+                    .clamp(diff_min, self.s(DIFF_MAX_W))
             };
             diff_w = want
-                .clamp(diff_min_w.min(max_w), max_w.max(diff_min_w))
-                .min(center.w);
-            let list_w = (center.w - diff_w).max(0);
-            center_head = Rect::new(center.x, center.y, list_w, head_h);
-            list = Rect::new(
-                center.x,
-                center.y + head_h,
-                list_w,
-                (center.h - head_h).max(0),
-            );
-        } else if bottom {
+                .clamp(diff_min.min(max_diff), max_diff.max(diff_min))
+                .min(avail);
+        }
+
+        let mut diff_h = 0;
+        if bottom {
             let avail = (center.h - head_h).max(0);
             let max_diff = (avail - self.s(120.0)).max(0);
             diff_h = self
                 .s(self.diff_h)
                 .clamp(self.s(DIFF_MIN).min(max_diff), max_diff.max(self.s(DIFF_MIN)))
                 .min(avail);
-            list = Rect::new(
-                center.x,
-                center.y + head_h,
-                center.w,
-                (center.h - head_h - diff_h).max(0),
-            );
         }
 
+        let details_right = if side {
+            center.right() - diff_w
+        } else {
+            center.right()
+        };
+        let details = if bottom {
+            Rect::new(
+                details_right - details_w,
+                center.y,
+                details_w,
+                (center.h - diff_h).max(0),
+            )
+        } else {
+            Rect::new(details_right - details_w, center.y, details_w, center.h)
+        };
+        let list_w = (details.x - center.x).max(0);
+        let list_h = (center.h - head_h - diff_h).max(0);
+        let center_head = Rect::new(center.x, center.y, list_w, head_h);
+        let list = Rect::new(center.x, center.y + head_h, list_w, list_h);
+
         let diff = if side {
-            Rect::new(center.x + list.w, center.y, diff_w, center.h)
+            Rect::new(center.right() - diff_w, center.y, diff_w, center.h)
         } else if bottom {
-            Rect::new(center.x, list.bottom(), center.w, diff_h)
+            Rect::new(center.x, center.y + center.h - diff_h, center.w, diff_h)
         } else {
             Rect::new(0, 0, 0, 0)
         };
+        let split_details = Rect::new(
+            details.x - self.s(3.0),
+            details.y,
+            self.s(6.0),
+            details.h,
+        );
         let split_diff = if side {
             Rect::new(diff.x - self.s(3.0), diff.y, self.s(6.0), diff.h)
         } else if bottom {
@@ -789,7 +796,7 @@ impl App {
             details,
             center,
             split_l: Rect::new(left.right() - self.s(3.0), left.y, self.s(6.0), left.h),
-            split_h: Rect::new(left.x, refs.bottom() - self.s(2.0), left.w, self.s(4.0)),
+            split_details,
             center_head,
             list,
             diff,
@@ -959,10 +966,13 @@ impl App {
         if g.split_l.contains(x, y) {
             return Hover::SplitL;
         }
-        if g.split_h.contains(x, y) {
-            return Hover::SplitH;
+        if g.split_details.contains(x, y) {
+            return Hover::SplitDetails;
         }
-        // колонка слева: сверху ветки
+        if g.diff.h > 0 && g.split_diff.contains(x, y) {
+            return Hover::SplitDiff;
+        }
+        // колонка слева: ветки
         if g.refs.contains(x, y) {
             let rows = self.ref_rows();
             let top = g.refs_list.y;
@@ -1005,13 +1015,10 @@ impl App {
             }
             return Hover::None;
         }
-        // нижняя панель центра: diff
+        // панель diff
         if g.diff.h > 0 {
             if g.btn_diff_close.contains(x, y) {
                 return Hover::BtnDiffClose;
-            }
-            if g.split_diff.contains(x, y) {
-                return Hover::SplitDiff;
             }
             if g.diff.contains(x, y) {
                 let content = self.diff_content_h();
@@ -1053,21 +1060,6 @@ impl App {
         rows.last()
             .map(|r| (r.rect.bottom() + self.refs_scroll as i32 - self.geom().refs_list.y) as f32)
             .unwrap_or(0.0)
-    }
-
-    /// Подгоняет высоту панели веток под содержимое (пока пользователь не тянул
-    /// разделитель), оставляя деталям коммита не меньше 40% высоты.
-    fn fit_refs_pane(&mut self) {
-        if !self.refs_fit || self.ch <= 0 {
-            return;
-        }
-        let body = (self.ch - self.s(HEADER_H) - self.s(FOOTER_H)).max(0) as f32;
-        if body <= 0.0 {
-            return;
-        }
-        let want = (self.refs_content_height() + self.s(44.0) as f32) / self.scale;
-        let cap = (body * 0.60).max(self.s(REFS_MIN) as f32) / self.scale;
-        self.refs_h = want.clamp(REFS_MIN, cap);
     }
 
     fn copy_rect(&self, g: &Geom) -> Rect {
@@ -1155,8 +1147,8 @@ impl App {
         }
 
         self.draw_refs(p, &g);
-        self.draw_details(p, &g);
         self.draw_center(p, &g);
+        self.draw_details(p, &g);
         self.draw_diff(p, &g);
         self.draw_header(p, &g);
         self.draw_footer(p, &g);
@@ -1327,14 +1319,12 @@ impl App {
 
     fn draw_splitters(&self, p: &mut Painter, g: &Geom) {
         let hot_l = self.hover == Hover::SplitL || matches!(self.drag, Some(Drag::SplitL));
-        let hot_h = self.hover == Hover::SplitH || matches!(self.drag, Some(Drag::SplitH));
+        let hot_dt = self.hover == Hover::SplitDetails || matches!(self.drag, Some(Drag::SplitDetails));
         p.fill(Rect::new(g.left.right() - 1, g.left.y, 1, g.left.h), if hot_l { ACCENT } else { LINE });
-        if self.detail.is_some() || !self.refs.is_empty() {
-            p.fill(
-                Rect::new(g.refs.x, g.refs.bottom() - 1, g.refs.w, 1),
-                if hot_h { ACCENT } else { LINE },
-            );
-        }
+        p.fill(
+            Rect::new(g.details.x, g.details.y, 1, g.details.h),
+            if hot_dt { ACCENT } else { LINE },
+        );
         if g.diff.h > 0 {
             let hot_d = self.hover == Hover::SplitDiff || matches!(self.drag, Some(Drag::SplitDiff));
             let line = if hot_d { ACCENT } else { LINE };
@@ -2440,9 +2430,8 @@ impl App {
                     SetCapture(self.hwnd);
                 }
             }
-            Hover::SplitH => {
-                self.refs_fit = false;
-                self.drag = Some(Drag::SplitH);
+            Hover::SplitDetails => {
+                self.drag = Some(Drag::SplitDetails);
                 unsafe {
                     SetCapture(self.hwnd);
                 }
@@ -2542,15 +2531,17 @@ impl App {
             let g = self.geom();
             match d {
                 Drag::SplitL => {
-                    let max = ((self.cw as f32 / self.scale) - 420.0).max(LEFT_MIN);
+                    let max = ((self.cw as f32 / self.scale)
+                        - (DETAILS_MIN_W + LIST_MIN_W))
+                        .max(LEFT_MIN);
                     self.left_w = (x as f32 / self.scale).clamp(LEFT_MIN, LEFT_MAX.min(max));
                 }
-                Drag::SplitH => {
-                    let top = self.s(HEADER_H) as f32;
-                    let logical = (y as f32 - top) / self.scale;
-                    let body_h = (self.ch as f32 - self.s(HEADER_H) as f32 - self.s(FOOTER_H) as f32) / self.scale;
-                    let max = (body_h - DETAILS_MIN).max(REFS_MIN);
-                    self.refs_h = logical.clamp(REFS_MIN.min(max), max);
+                Drag::SplitDetails => {
+                    let logical = (g.details.right() - x) as f32 / self.scale;
+                    let max = ((g.details.right() - g.list.x - self.s(LIST_MIN_W)) as f32
+                        / self.scale)
+                        .max(DETAILS_MIN_W);
+                    self.details_w = logical.clamp(DETAILS_MIN_W, max.min(DETAILS_MAX_W));
                 }
                 Drag::SplitDiff => {
                     if g.diff_side {
@@ -2558,8 +2549,8 @@ impl App {
                         let left = self
                             .s(self.left_w)
                             .clamp(self.s(LEFT_MIN), self.s(LEFT_MAX));
-                        let center_w = (self.cw - left) as f32;
-                        let max = (center_w / self.scale - LIST_MIN_W).max(DIFF_MIN_W);
+                        let avail = (self.cw - left - g.details.w) as f32;
+                        let max = (avail / self.scale - LIST_MIN_W).max(DIFF_MIN_W);
                         self.diff_w = logical.clamp(DIFF_MIN_W, max);
                     } else {
                         let bottom = (self.ch - self.s(FOOTER_H)) as f32;
@@ -2698,8 +2689,7 @@ impl App {
 
     pub fn cursor_kind(&self) -> usize {
         match self.hover {
-            Hover::SplitL => IDC_SIZEWE,
-            Hover::SplitH => IDC_SIZENS,
+            Hover::SplitL | Hover::SplitDetails => IDC_SIZEWE,
             Hover::SplitDiff => {
                 if self.geom().diff_side {
                     IDC_SIZEWE
