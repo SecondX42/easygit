@@ -70,4 +70,6 @@ pub const LEFT_MIN: f32 = 270.0;
 pub const LEFT_MAX: f32 = 560.0;
 pub const REFS_MIN: f32 = 140.0;
 pub const DETAILS_MIN: f32 = 200.0;
+pub const DIFF_MIN: f32 = 150.0;
+pub const DIFF_DEFAULT: f32 = 340.0;
 pub const PAD: f32 = 12.0;

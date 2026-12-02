@@ -1,7 +1,7 @@
 //! Приложение: состояние, отрисовка, ввод.
 
 use crate::gdi::*;
-use crate::git::{self, ChipKind, Commit, RefKind};
+use crate::git::{self, ChipKind, Commit, DiffKind, RefKind};
 use crate::graph;
 use crate::theme::*;
 use crate::util;
@@ -42,6 +42,7 @@ struct LogOk {
 enum JobResult {
     Log { gen: u64, res: Result<LogOk, String> },
     Details { hash: String, res: Result<git::Detail, String> },
+    Diff { gen: u64, hash: String, path: String, res: Result<git::Diff, String> },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -49,17 +50,21 @@ enum Hover {
     None,
     Row(usize),
     RefRow(usize),
+    FileRow(usize),
     AllRefs,
     BtnOpen,
     BtnRefresh,
     BtnMin,
     BtnMax,
     BtnClose,
+    BtnDiffClose,
     SplitL,
     SplitH,
+    SplitDiff,
     ThumbMain,
     ThumbRefs,
     ThumbDetails,
+    ThumbDiff,
     CopyHash,
     EmptyOpen,
 }
@@ -68,9 +73,11 @@ enum Hover {
 enum Drag {
     SplitL,
     SplitH,
+    SplitDiff,
     ThumbMain { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbRefs { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDetails { grab_y: i32, scroll0: f32, thumb_h: i32 },
+    ThumbDiff { grab_y: i32, scroll0: f32, thumb_h: i32 },
 }
 
 struct Geom {
@@ -84,6 +91,11 @@ struct Geom {
     split_h: Rect,
     center_head: Rect,
     list: Rect,
+    diff: Rect,
+    diff_head: Rect,
+    diff_body: Rect,
+    split_diff: Rect,
+    btn_diff_close: Rect,
     refs_list: Rect,
     btn_open: Rect,
     btn_refresh: Rect,
@@ -134,6 +146,18 @@ pub struct App {
     refs_scroll: f32,
     detail_scroll: f32,
     detail_h: f32,
+    file_rects: Vec<Rect>,
+
+    diff_open: bool,
+    diff: Option<git::Diff>,
+    diff_error: Option<String>,
+    diff_path: Option<String>,
+    diff_loading: bool,
+    diff_scroll: f32,
+    diff_h: f32,
+    diff_heights: Vec<i32>,
+    diff_heights_w: i32,
+    diff_gen: u64,
     left_w: f32,
     refs_h: f32,
     refs_fit: bool,
@@ -186,6 +210,17 @@ impl App {
             refs_scroll: 0.0,
             detail_scroll: 0.0,
             detail_h: 0.0,
+            file_rects: Vec::new(),
+            diff_open: false,
+            diff: None,
+            diff_error: None,
+            diff_path: None,
+            diff_loading: false,
+            diff_scroll: 0.0,
+            diff_h: DIFF_DEFAULT,
+            diff_heights: Vec::new(),
+            diff_heights_w: 0,
+            diff_gen: 0,
             left_w: LEFT_W,
             refs_h: 320.0,
             refs_fit: true,
@@ -302,6 +337,7 @@ impl App {
         self.detail = None;
         self.sel_hash = None;
         self.detail_cache.clear();
+        self.close_diff();
         self.scroll = 0.0;
         self.refs_scroll = 0.0;
         self.spawn_job(move || match git::open(&root) {
@@ -330,6 +366,7 @@ impl App {
         let gen = self.gen;
         self.loading_log = true;
         let keep = self.sel_hash.clone();
+        self.close_diff();
         self.spawn_job(move || {
             let refs = git::refs(&root).unwrap_or_default();
             match git::log(&root, spec.as_deref(), &refs, LIMIT) {
@@ -354,6 +391,7 @@ impl App {
     }
 
     fn load_detail(&mut self) {
+        self.file_rects.clear();
         let Some(hash) = self.sel_hash.clone() else { return };
         if let Some(d) = self.detail_cache.get(&hash) {
             self.detail = Some(d.clone());
@@ -373,6 +411,50 @@ impl App {
             res: git::details(&root, &hash, merge),
             hash,
         });
+    }
+
+    /// Открыть diff файла выбранного коммита в нижней панели центра.
+    fn open_diff(&mut self, path: String, old_path: Option<String>) {
+        let Some(hash) = self.sel_hash.clone() else { return };
+        if self.diff_open
+            && self.diff_path.as_deref() == Some(path.as_str())
+            && (self.diff.is_some() || self.diff_loading)
+        {
+            self.diff_open = true;
+            return;
+        }
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        self.diff_open = true;
+        self.diff_path = Some(path.clone());
+        self.diff = None;
+        self.diff_error = None;
+        self.diff_loading = true;
+        self.diff_scroll = 0.0;
+        self.diff_heights.clear();
+        self.diff_heights_w = 0;
+        self.diff_gen += 1;
+        let gen = self.diff_gen;
+        self.spawn_job(move || {
+            let res = git::diff(&root, &hash, &path, old_path.as_deref());
+            JobResult::Diff { gen, hash, path, res }
+        });
+        self.clamp_scroll();
+    }
+
+    fn close_diff(&mut self) {
+        if !self.diff_open && self.diff.is_none() && self.diff_path.is_none() {
+            return;
+        }
+        self.diff_open = false;
+        self.diff = None;
+        self.diff_error = None;
+        self.diff_path = None;
+        self.diff_loading = false;
+        self.diff_scroll = 0.0;
+        self.diff_heights.clear();
+        self.diff_heights_w = 0;
+        self.diff_gen += 1;
     }
 
     pub fn on_job(&mut self) {
@@ -463,6 +545,29 @@ impl App {
                     }
                     self.invalidate();
                 }
+                JobResult::Diff { gen, hash, path, res } => {
+                    if gen != self.diff_gen
+                        || Some(&hash) != self.sel_hash.as_ref()
+                        || self.diff_path.as_deref() != Some(path.as_str())
+                    {
+                        continue;
+                    }
+                    self.diff_loading = false;
+                    self.diff_heights.clear();
+                    self.diff_heights_w = 0;
+                    match res {
+                        Ok(d) => {
+                            self.diff_error = None;
+                            self.diff = Some(d);
+                        }
+                        Err(e) => {
+                            self.diff = None;
+                            self.diff_error = Some(e);
+                        }
+                    }
+                    self.diff_scroll = 0.0;
+                    self.invalidate();
+                }
             }
         }
     }
@@ -480,6 +585,7 @@ impl App {
         self.scroll = 0.0;
         self.sel_hash = None;
         self.detail = None;
+        self.close_diff();
         let refs_now = self.refs.clone();
         self.spawn_job(move || match git::log(&root, view.as_deref(), &refs_now, LIMIT) {
             Ok(mut commits) => {
@@ -508,13 +614,13 @@ impl App {
     }
 
     fn clamp_scroll(&mut self) {
-        let view_h = self.ch - self.s(HEADER_H) - self.s(FOOTER_H) - self.s(30.0);
+        let view_h = self.geom().list.h;
         let m = self.max_scroll(view_h.max(0));
         self.scroll = self.scroll.clamp(0.0, m);
     }
 
     fn ensure_visible(&mut self) {
-        let view_h = (self.ch - self.s(HEADER_H) - self.s(FOOTER_H) - self.s(30.0)).max(0);
+        let view_h = self.geom().list.h.max(0);
         let top = self.sel as f32 * self.row_h();
         let bottom = top + self.row_h();
         if top < self.scroll {
@@ -529,7 +635,11 @@ impl App {
         if i >= self.commits.len() || i == self.sel && self.detail.is_some() {
             return;
         }
+        if i != self.sel {
+            self.close_diff();
+        }
         self.sel = i;
+        self.file_rects.clear();
         self.sel_hash = self.commits.get(i).map(|c| c.hash.clone());
         self.detail_scroll = 0.0;
         self.ensure_visible();
@@ -578,8 +688,46 @@ impl App {
         let btn_max = Rect::new(ctrl_x + ctrl_w, 0, ctrl_w, hh);
         let btn_close = Rect::new(ctrl_x + ctrl_w * 2, 0, ctrl_w, hh);
 
-        let center_head = Rect::new(center.x, center.y, center.w, self.s(30.0));
-        let list = Rect::new(center.x, center.y + self.s(30.0), center.w, (center.h - self.s(30.0)).max(0));
+        let head_h = self.s(30.0);
+        let center_head = Rect::new(center.x, center.y, center.w, head_h);
+        // Нижняя панель центра — diff выбранного файла. Появляется только при
+        // достаточной высоте, иначе список истории остаётся на всю колонку.
+        let avail = (center.h - head_h).max(0);
+        let diff_on = self.diff_open && avail > self.s(DIFF_MIN + 60.0);
+        let mut diff_h = 0;
+        if diff_on {
+            let max_diff = (avail - self.s(120.0)).max(0);
+            diff_h = self
+                .s(self.diff_h)
+                .clamp(self.s(DIFF_MIN).min(max_diff), max_diff.max(self.s(DIFF_MIN)))
+                .min(avail);
+        }
+        let list = Rect::new(
+            center.x,
+            center.y + head_h,
+            center.w,
+            (center.h - head_h - diff_h).max(0),
+        );
+        let diff = Rect::new(center.x, list.bottom(), center.w, diff_h);
+        let split_diff = Rect::new(
+            center.x,
+            diff.y - self.s(2.0),
+            center.w,
+            if diff_h > 0 { self.s(4.0) } else { 0 },
+        );
+        let diff_head = Rect::new(diff.x, diff.y, diff.w, self.s(28.0).min(diff_h));
+        let diff_body = Rect::new(
+            diff.x,
+            diff.y + self.s(28.0),
+            diff.w,
+            (diff_h - self.s(28.0)).max(0),
+        );
+        let btn_diff_close = Rect::new(
+            diff.right() - self.s(34.0),
+            diff.y + self.s(4.0),
+            self.s(26.0),
+            self.s(20.0),
+        );
 
         let empty_open = Rect::new(
             self.cw / 2 - self.s(80.0),
@@ -599,6 +747,11 @@ impl App {
             split_h: Rect::new(left.x, refs.bottom() - self.s(2.0), left.w, self.s(4.0)),
             center_head,
             list,
+            diff,
+            diff_head,
+            diff_body,
+            split_diff,
+            btn_diff_close,
             refs_list: Rect::new(
                 left.x,
                 refs.y + self.s(36.0),
@@ -614,8 +767,11 @@ impl App {
         }
     }
 
-    fn scrollbar(&self, area: Rect, content: f32, scroll: f32) -> Option<(Rect, Rect)> {
-        if content <= area.h as f32 || area.h <= 0 {
+    fn diff_content_h(&self) -> f32 {
+        self.diff_heights.iter().map(|&h| h as f32).sum::<f32>() + self.s(8.0) as f32
+    }
+
+    fn scrollbar(&self, area: Rect, content: f32, scroll: f32) -> Option<(Rect, Rect)> {        if content <= area.h as f32 || area.h <= 0 {
             return None;
         }
         let track = Rect::new(area.right() - self.s(10.0), area.y + self.s(4.0), self.s(6.0), area.h - self.s(8.0));
@@ -790,6 +946,11 @@ impl App {
                 return Hover::CopyHash;
             }
             let view = self.details_view(&g);
+            if view.contains(x, y) {
+                if let Some(i) = self.file_rects.iter().position(|r| r.contains(x, y)) {
+                    return Hover::FileRow(i);
+                }
+            }
             if let Some((_, thumb)) = self.scrollbar(view, self.detail_h, self.detail_scroll) {
                 let zone = Rect::new(view.right() - self.s(14.0), thumb.y, self.s(14.0), thumb.h);
                 if zone.contains(x, y) {
@@ -797,6 +958,30 @@ impl App {
                 }
             }
             return Hover::None;
+        }
+        // нижняя панель центра: diff
+        if g.diff.h > 0 {
+            if g.btn_diff_close.contains(x, y) {
+                return Hover::BtnDiffClose;
+            }
+            if g.split_diff.contains(x, y) {
+                return Hover::SplitDiff;
+            }
+            if g.diff.contains(x, y) {
+                let content = self.diff_content_h();
+                if let Some((_, thumb)) = self.scrollbar(g.diff_body, content, self.diff_scroll) {
+                    let zone = Rect::new(
+                        g.diff_body.right() - self.s(14.0),
+                        thumb.y,
+                        self.s(14.0),
+                        thumb.h,
+                    );
+                    if zone.contains(x, y) {
+                        return Hover::ThumbDiff;
+                    }
+                }
+                return Hover::None;
+            }
         }
         // центр
         if g.list.contains(x, y) {
@@ -926,6 +1111,7 @@ impl App {
         self.draw_refs(p, &g);
         self.draw_details(p, &g);
         self.draw_center(p, &g);
+        self.draw_diff(p, &g);
         self.draw_header(p, &g);
         self.draw_footer(p, &g);
         self.draw_splitters(p, &g);
@@ -1103,6 +1289,13 @@ impl App {
                 if hot_h { ACCENT } else { LINE },
             );
         }
+        if g.diff.h > 0 {
+            let hot_d = self.hover == Hover::SplitDiff || matches!(self.drag, Some(Drag::SplitDiff));
+            p.fill(
+                Rect::new(g.diff.x, g.diff.y, g.diff.w, 1),
+                if hot_d { ACCENT } else { LINE },
+            );
+        }
     }
 
     fn draw_footer(&self, p: &mut Painter, g: &Geom) {
@@ -1132,6 +1325,8 @@ impl App {
             "загрузка…".to_string()
         } else if self.repo.is_none() {
             "перетащите папку в окно".to_string()
+        } else if self.diff_open && g.diff.h > 0 {
+            "Esc — закрыть diff  ·  F5 — обновить".to_string()
         } else {
             match self.opened_at {
                 Some(t) => format!("обновлено в {}  ·  F5 — обновить", util::clock(t)),
@@ -1602,6 +1797,7 @@ impl App {
     }
 
     fn draw_details(&mut self, p: &mut Painter, g: &Geom) {
+        self.file_rects.clear();
         let pane = g.details;
         if pane.h <= 0 {
             return;
@@ -1789,14 +1985,26 @@ impl App {
         y += self.s(22.0);
 
         if let Some(d) = &self.detail {
-            if d.merge {
+            let merge = d.merge;
+            let files = d.files.clone();
+            if merge {
                 let msg = "Слияние: комбинированный diff не показывается";
                 let mh = p.text_height(msg, self.fonts.small, content_w, flags);
                 p.text(msg, Rect::new(x, y, content_w, mh), TEXT_FAINT, self.fonts.small, flags);
                 y += mh;
             } else {
+                let empty = files.is_empty();
                 let row_h = self.s(21.0);
-                for f in &d.files {
+                for (fi, f) in files.iter().enumerate() {
+                    let rr = Rect::new(x, y, content_w, row_h);
+                    self.file_rects.push(rr);
+                    let selected = self.diff_open
+                        && self.diff_path.as_deref() == Some(f.path.as_str());
+                    if selected {
+                        p.round(rr, self.s(4.0) as f32, tint(ACCENT, PANEL, 0.16));
+                    } else if self.hover == Hover::FileRow(fi) {
+                        p.round(rr, self.s(4.0) as f32, HOVER);
+                    }
                     let name = if let Some(old) = &f.old_path {
                         format!("{old} → {}", f.path)
                     } else {
@@ -1805,7 +2013,7 @@ impl App {
                     p.text(
                         &name,
                         Rect::new(x, y, (content_w - self.s(76.0)).max(0), row_h),
-                        TEXT_DIM,
+                        if selected { TEXT } else { TEXT_DIM },
                         self.fonts.small,
                         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
@@ -1838,7 +2046,7 @@ impl App {
                     }
                     y += row_h;
                 }
-                if d.files.is_empty() && !self.loading_detail {
+                if empty && !self.loading_detail {
                     p.text(
                         "Пустой коммит",
                         Rect::new(x, y, content_w, self.s(18.0)),
@@ -1868,6 +2076,244 @@ impl App {
         }
     }
 
+    fn ensure_diff_heights(&mut self, p: &mut Painter, text_w: i32) {
+        if text_w <= 0 {
+            self.diff_heights.clear();
+            self.diff_heights_w = text_w;
+            return;
+        }
+        let n = self.diff.as_ref().map(|d| d.lines.len()).unwrap_or(0);
+        if self.diff_heights_w == text_w && self.diff_heights.len() == n {
+            return;
+        }
+        let font = self.fonts.mono_small;
+        let min_h = self.s(16.0);
+        let flags = DT_WORDBREAK | DT_NOPREFIX;
+        let mut hs = Vec::with_capacity(n);
+        if let Some(d) = &self.diff {
+            for line in &d.lines {
+                let h = if line.text.is_empty() {
+                    0
+                } else {
+                    p.text_height(&line.text, font, text_w, flags)
+                };
+                hs.push(h.max(min_h));
+            }
+        }
+        self.diff_heights = hs;
+        self.diff_heights_w = text_w;
+    }
+
+    fn draw_diff(&mut self, p: &mut Painter, g: &Geom) {
+        if g.diff.h <= 0 {
+            return;
+        }
+        let pane = g.diff;
+        p.fill(pane, PANEL_2);
+        p.fill(g.diff_head, PANEL);
+        p.fill(Rect::new(pane.x, pane.y, pane.w, 1), LINE);
+
+        let pad = self.s(PAD);
+        let hh = g.diff_head.h;
+
+        let label = "ИЗМЕНЕНИЯ ФАЙЛА";
+        let lw = p.text_width(label, self.fonts.small);
+        p.text(
+            label,
+            Rect::new(pane.x + pad, g.diff_head.y, lw + 2, hh),
+            TEXT_FAINT,
+            self.fonts.small,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+
+        let path = self.diff_path.clone().unwrap_or_default();
+        let px = pane.x + pad + lw + self.s(12.0);
+        let pv_w = (g.btn_diff_close.x - self.s(12.0) - px).max(0);
+        p.text(
+            &path,
+            Rect::new(px, g.diff_head.y, pv_w, hh),
+            TEXT_DIM,
+            self.fonts.ui,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let close_hot = self.hover == Hover::BtnDiffClose;
+        if close_hot {
+            p.round(g.btn_diff_close, self.s(4.0) as f32, BTN_HOVER);
+        }
+        let cx = g.btn_diff_close.x + g.btn_diff_close.w / 2;
+        let cy = g.btn_diff_close.y + g.btn_diff_close.h / 2;
+        let d = self.s(4.0);
+        let cc = if close_hot { TEXT } else { TEXT_DIM };
+        let lw2 = 1.2;
+        p.line((cx - d) as f32, (cy - d) as f32, (cx + d) as f32, (cy + d) as f32, lw2, cc);
+        p.line((cx + d) as f32, (cy - d) as f32, (cx - d) as f32, (cy + d) as f32, lw2, cc);
+
+        if let Some(d) = &self.diff {
+            let rem = format!("−{}", d.removed);
+            let add = format!("+{}", d.added);
+            let rw = p.text_width(&rem, self.fonts.small);
+            let aw = p.text_width(&add, self.fonts.small);
+            let right = g.btn_diff_close.x - self.s(12.0);
+            p.text(
+                &rem,
+                Rect::new(right - rw, g.diff_head.y, rw + 1, hh),
+                if d.removed > 0 { RED } else { TEXT_FAINT },
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            p.text(
+                &add,
+                Rect::new(right - rw - self.s(10.0) - aw, g.diff_head.y, aw + 1, hh),
+                if d.added > 0 { GREEN } else { TEXT_FAINT },
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
+
+        let body = g.diff_body;
+        if body.h <= 0 {
+            return;
+        }
+        if self.diff_loading {
+            p.text(
+                "Загрузка изменений…",
+                Rect::new(body.x, body.y, body.w, body.h),
+                TEXT_FAINT,
+                self.fonts.ui,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            return;
+        }
+        if let Some(e) = &self.diff_error {
+            p.text(
+                e,
+                Rect::new(
+                    body.x + self.s(16.0),
+                    body.y + self.s(12.0),
+                    (body.w - self.s(32.0)).max(0),
+                    (body.h - self.s(24.0)).max(0),
+                ),
+                RED,
+                self.fonts.ui,
+                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            return;
+        }
+        let nlines = self.diff.as_ref().map(|d| d.lines.len()).unwrap_or(0);
+        if nlines == 0 {
+            p.text(
+                "Нет текстовых изменений (возможно, бинарный файл)",
+                Rect::new(body.x, body.y, body.w, body.h),
+                TEXT_FAINT,
+                self.fonts.ui,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            return;
+        }
+
+        let gutter = self.s(86.0);
+        let text_x = body.x + gutter;
+        let text_w = (body.right() - self.s(18.0) - text_x).max(0);
+        self.ensure_diff_heights(p, text_w);
+        let content = self.diff_content_h();
+        let maxs = (content - body.h as f32).max(0.0);
+        if self.diff_scroll > maxs {
+            self.diff_scroll = maxs;
+        }
+
+        let Some(d) = &self.diff else { return };
+        let saved = p.clip(body);
+        let mut y = body.y + self.s(4.0) - self.diff_scroll.round() as i32;
+        let num_w = self.s(32.0);
+        let first_h = self.s(16.0);
+        for (i, line) in d.lines.iter().enumerate() {
+            let h = self.diff_heights.get(i).copied().unwrap_or(first_h);
+            let rr = Rect::new(body.x, y, body.w, h);
+            if rr.bottom() >= body.y && rr.y <= body.bottom() {
+                let (fg, bg) = match line.kind {
+                    DiffKind::Add => (GREEN, Some(tint(GREEN, PANEL_2, 0.09))),
+                    DiffKind::Del => (RED, Some(tint(RED, PANEL_2, 0.09))),
+                    DiffKind::Hunk => (ACCENT, Some(tint(ACCENT, PANEL_2, 0.10))),
+                    DiffKind::Ctx => (TEXT_DIM, None),
+                    DiffKind::Meta => (TEXT_FAINT, None),
+                };
+                if let Some(bg) = bg {
+                    p.fill(Rect::new(body.x, rr.y, body.w, rr.h), bg);
+                }
+                if line.kind == DiffKind::Hunk || line.kind == DiffKind::Meta {
+                    p.text(
+                        &line.text,
+                        Rect::new(text_x, rr.y, text_w, rr.h),
+                        fg,
+                        self.fonts.mono_small,
+                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+                    );
+                } else {
+                    let nh = first_h.min(rr.h);
+                    let ol = line.old.map(|n| n.to_string()).unwrap_or_default();
+                    let nl = line.new.map(|n| n.to_string()).unwrap_or_default();
+                    p.text(
+                        &ol,
+                        Rect::new(body.x + self.s(6.0), rr.y, num_w, nh),
+                        TEXT_FAINT,
+                        self.fonts.mono_small,
+                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                    p.text(
+                        &nl,
+                        Rect::new(body.x + self.s(42.0), rr.y, num_w, nh),
+                        TEXT_FAINT,
+                        self.fonts.mono_small,
+                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                    let marker = match line.kind {
+                        DiffKind::Add => "+",
+                        DiffKind::Del => "-",
+                        _ => " ",
+                    };
+                    p.text(
+                        marker,
+                        Rect::new(body.x + self.s(74.0), rr.y, self.s(10.0), nh),
+                        fg,
+                        self.fonts.mono_small,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                    p.text(
+                        &line.text,
+                        Rect::new(text_x, rr.y, text_w, rr.h),
+                        fg,
+                        self.fonts.mono_small,
+                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+                    );
+                }
+            }
+            y += h;
+            if y > body.bottom() {
+                break;
+            }
+        }
+        if d.truncated {
+            p.text(
+                "… diff обрезан: файл слишком большой",
+                Rect::new(text_x, y, text_w, self.s(18.0)),
+                YELLOW,
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
+        p.unclip(saved);
+
+        if let Some((track, thumb)) = self.scrollbar(body, content, self.diff_scroll) {
+            p.round(track, self.s(3.0) as f32, mix(SCROLL_THUMB, PANEL_2, 0.5));
+            let hot = self.hover == Hover::ThumbDiff;
+            p.round(
+                thumb,
+                self.s(3.0) as f32,
+                if hot { SCROLL_THUMB_HOVER } else { SCROLL_THUMB },
+            );
+        }
+    }
 }
 
 fn strip_subject(body: &str, subject: &str) -> String {
@@ -1938,6 +2384,33 @@ impl App {
                 }
             }
             Hover::Row(i) => self.select(i),
+            Hover::BtnDiffClose => self.close_diff(),
+            Hover::FileRow(i) => {
+                if let Some(f) = self.detail.as_ref().and_then(|d| d.files.get(i)) {
+                    let path = f.path.clone();
+                    let old = f.old_path.clone();
+                    self.open_diff(path, old);
+                }
+            }
+            Hover::SplitDiff => {
+                self.drag = Some(Drag::SplitDiff);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            Hover::ThumbDiff => {
+                let content = self.diff_content_h();
+                if let Some((_, thumb)) = self.scrollbar(g.diff_body, content, self.diff_scroll) {
+                    self.drag = Some(Drag::ThumbDiff {
+                        grab_y: y,
+                        scroll0: self.diff_scroll,
+                        thumb_h: thumb.h,
+                    });
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                }
+            }
             Hover::ThumbMain => {
                 let content = self.commits.len() as f32 * self.row_h();
                 if let Some((_, thumb)) = self.scrollbar(g.list, content, self.scroll) {
@@ -2008,6 +2481,17 @@ impl App {
                     let max = (body_h - DETAILS_MIN).max(REFS_MIN);
                     self.refs_h = logical.clamp(REFS_MIN.min(max), max);
                 }
+                Drag::SplitDiff => {
+                    let bottom = (self.ch - self.s(FOOTER_H)) as f32;
+                    let logical = (bottom - y as f32) / self.scale;
+                    let body = (self.ch as f32
+                        - self.s(HEADER_H) as f32
+                        - self.s(FOOTER_H) as f32)
+                        / self.scale;
+                    let max = (body - 30.0 - 120.0).max(DIFF_MIN);
+                    self.diff_h = logical.clamp(DIFF_MIN, max);
+                    self.clamp_scroll();
+                }
                 Drag::ThumbMain { grab_y, scroll0, thumb_h } => {
                     let content = self.commits.len() as f32 * self.row_h();
                     if let Some((track, _)) = self.scrollbar(g.list, content, self.scroll) {
@@ -2033,6 +2517,15 @@ impl App {
                         let maxs = (self.detail_h - view.h as f32).max(0.0);
                         let dy = (y - grab_y) as f32;
                         self.detail_scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
+                    }
+                }
+                Drag::ThumbDiff { grab_y, scroll0, thumb_h } => {
+                    let content = self.diff_content_h();
+                    if let Some((track, _)) = self.scrollbar(g.diff_body, content, self.diff_scroll) {
+                        let range = (track.h - thumb_h).max(1) as f32;
+                        let maxs = (content - g.diff_body.h as f32).max(0.0);
+                        let dy = (y - grab_y) as f32;
+                        self.diff_scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
                     }
                 }
             }
@@ -2077,6 +2570,9 @@ impl App {
             let view = self.details_view(&g);
             let max = (self.detail_h - view.h as f32).max(0.0);
             self.detail_scroll = (self.detail_scroll - step).clamp(0.0, max);
+        } else if g.diff.h > 0 && g.diff.contains(x, y) {
+            let max = (self.diff_content_h() - g.diff_body.h as f32).max(0.0);
+            self.diff_scroll = (self.diff_scroll - step).clamp(0.0, max);
         } else if g.list.contains(x, y) || g.center.contains(x, y) {
             let max = self.max_scroll(g.list.h);
             self.scroll = (self.scroll - step).clamp(0.0, max);
@@ -2088,6 +2584,7 @@ impl App {
         let n = self.commits.len();
         match vk {
             VK_F5 => self.reload(),
+            VK_ESCAPE => self.close_diff(),
             VK_DOWN => {
                 if n > 0 {
                     self.select((self.sel + 1).min(n - 1));
@@ -2121,15 +2618,17 @@ impl App {
     pub fn cursor_kind(&self) -> usize {
         match self.hover {
             Hover::SplitL => IDC_SIZEWE,
-            Hover::SplitH => IDC_SIZENS,
+            Hover::SplitH | Hover::SplitDiff => IDC_SIZENS,
             Hover::BtnOpen
             | Hover::BtnRefresh
             | Hover::BtnMin
             | Hover::BtnMax
             | Hover::BtnClose
+            | Hover::BtnDiffClose
             | Hover::EmptyOpen
             | Hover::AllRefs
             | Hover::RefRow(_)
+            | Hover::FileRow(_)
             | Hover::CopyHash
             | Hover::Row(_) => IDC_HAND,
             _ => IDC_ARROW,

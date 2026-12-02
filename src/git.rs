@@ -76,6 +76,33 @@ pub struct Detail {
     pub merge: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiffKind {
+    Meta,
+    Hunk,
+    Add,
+    Del,
+    Ctx,
+}
+
+#[derive(Clone)]
+pub struct DiffLine {
+    pub kind: DiffKind,
+    pub text: String,
+    /// Номер строки в старой версии (для `-` и контекста).
+    pub old: Option<u32>,
+    /// Номер строки в новой версии (для `+` и контекста).
+    pub new: Option<u32>,
+}
+
+#[derive(Clone, Default)]
+pub struct Diff {
+    pub lines: Vec<DiffLine>,
+    pub added: i64,
+    pub removed: i64,
+    pub truncated: bool,
+}
+
 fn run(dir: Option<&str>, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("git");
     if let Some(d) = dir {
@@ -365,4 +392,119 @@ pub fn details(root: &str, hash: &str, merge: bool) -> Result<Detail, String> {
         }
     }
     Ok(Detail { body, files, added, removed, merge })
+}
+
+const DIFF_LIMIT: usize = 8000;
+
+/// Unified-diff одного файла в коммите. Для переименований передаём и старый
+/// путь: pathspec по новому имени не всегда находит пару для `-M`.
+pub fn diff(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Result<Diff, String> {
+    let out = match diff_raw(root, hash, path, old_path) {
+        Ok(o) if !o.is_empty() => o,
+        other => {
+            if let Some(old) = old_path.filter(|o| *o != path) {
+                if let Ok(o) = diff_raw(root, hash, old, None) {
+                    if !o.is_empty() {
+                        return Ok(parse_diff(&decode(&o)));
+                    }
+                }
+            }
+            other?
+        }
+    };
+    Ok(parse_diff(&decode(&out)))
+}
+
+fn diff_raw(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut args: Vec<String> = vec![
+        "-c".into(),
+        "core.quotepath=false".into(),
+        "show".into(),
+        "--no-color".into(),
+        "--no-ext-diff".into(),
+        "--format=".into(),
+        "--unified=3".into(),
+        "-M".into(),
+        hash.into(),
+        "--".into(),
+        path.into(),
+    ];
+    if let Some(old) = old_path {
+        if old != path {
+            args.push(old.into());
+        }
+    }
+    let sa: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run(Some(root), &sa)
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
+    let mut nums = Vec::new();
+    for tok in line.split_whitespace() {
+        if let Some(body) = tok.strip_prefix('-').or_else(|| tok.strip_prefix('+')) {
+            let n = body.split(',').next().unwrap_or("").parse::<u32>().ok()?;
+            nums.push(n);
+            if nums.len() == 2 {
+                return Some((nums[0], nums[1]));
+            }
+        }
+    }
+    None
+}
+
+fn parse_diff(text: &str) -> Diff {
+    let mut d = Diff::default();
+    let mut in_hunk = false;
+    let (mut old_n, mut new_n) = (0u32, 0u32);
+
+    for raw in text.lines() {
+        if d.lines.len() >= DIFF_LIMIT {
+            d.truncated = true;
+            break;
+        }
+        let line = raw.trim_end_matches('\r');
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+        }
+        // Служебный заголовок файла уже виден в шапке панели — не дублируем.
+        if !in_hunk
+            && (line.starts_with("diff --git ")
+                || line.starts_with("index ")
+                || line.starts_with("--- ")
+                || line.starts_with("+++ "))
+        {
+            continue;
+        }
+
+        let (kind, old, new, body) = if line.starts_with("@@") {
+            in_hunk = true;
+            if let Some((o, n)) = parse_hunk_header(line) {
+                old_n = o;
+                new_n = n;
+            }
+            (DiffKind::Hunk, None, None, line.to_string())
+        } else if in_hunk && line.starts_with('+') {
+            let n = new_n;
+            new_n += 1;
+            d.added += 1;
+            (DiffKind::Add, None, Some(n), line[1..].to_string())
+        } else if in_hunk && line.starts_with('-') {
+            let n = old_n;
+            old_n += 1;
+            d.removed += 1;
+            (DiffKind::Del, Some(n), None, line[1..].to_string())
+        } else if in_hunk && line.starts_with(' ') {
+            let o = old_n;
+            let n = new_n;
+            old_n += 1;
+            new_n += 1;
+            (DiffKind::Ctx, Some(o), Some(n), line[1..].to_string())
+        } else {
+            (DiffKind::Meta, None, None, line.to_string())
+        };
+
+        d.lines.push(DiffLine { kind, text: body, old, new });
+    }
+
+    d
 }
