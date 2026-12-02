@@ -1009,6 +1009,12 @@ impl App {
 
         let icon = |hot: bool| if hot { TEXT } else { TEXT_DIM };
         let w = self.s(1.0) as f32;
+        let outline = |p: &mut Painter, r: Rect, c: u32| {
+            p.line(r.x as f32, r.y as f32, r.right() as f32, r.y as f32, w, c);
+            p.line(r.right() as f32, r.y as f32, r.right() as f32, r.bottom() as f32, w, c);
+            p.line(r.right() as f32, r.bottom() as f32, r.x as f32, r.bottom() as f32, w, c);
+            p.line(r.x as f32, r.bottom() as f32, r.x as f32, r.y as f32, w, c);
+        };
         let cy = g.btn_min.y + g.btn_min.h / 2;
 
         let cx = g.btn_min.x + g.btn_min.w / 2;
@@ -1022,25 +1028,33 @@ impl App {
         );
 
         let cx = g.btn_max.x + g.btn_max.w / 2;
+        let c = icon(max_hot);
         if unsafe { IsZoomed(self.hwnd) } != 0 {
-            p.round_stroke(
-                Rect::new(cx - self.s(2.0), cy - self.s(5.0), self.s(7.0), self.s(7.0)),
-                0.0,
-                w,
-                icon(max_hot),
+            let back = Rect::new(
+                cx - self.s(2.0),
+                cy - self.s(5.0),
+                self.s(7.0),
+                self.s(7.0),
             );
-            p.round_stroke(
-                Rect::new(cx - self.s(5.0), cy - self.s(2.0), self.s(7.0), self.s(7.0)),
-                0.0,
+            p.line(back.x as f32, back.y as f32, back.right() as f32, back.y as f32, w, c);
+            p.line(
+                back.right() as f32,
+                back.y as f32,
+                back.right() as f32,
+                back.bottom() as f32,
                 w,
-                icon(max_hot),
+                c,
+            );
+            outline(
+                p,
+                Rect::new(cx - self.s(5.0), cy - self.s(2.0), self.s(7.0), self.s(7.0)),
+                c,
             );
         } else {
-            p.round_stroke(
+            outline(
+                p,
                 Rect::new(cx - self.s(5.0), cy - self.s(5.0), self.s(10.0), self.s(10.0)),
-                0.0,
-                w,
-                icon(max_hot),
+                c,
             );
         }
 
@@ -1298,8 +1312,10 @@ impl App {
         let author_w = self.s(140.0).min(list.w / 5);
         let date_x = list.right() - pad - self.s(14.0) - date_w;
         let author_x = date_x - author_w - self.s(10.0);
+        let hash_w = self.s(54.0);
+        let hash_x = author_x - hash_w - self.s(10.0);
         let subj_x = list.x + gutter_w + self.s(10.0);
-        let subj_w = (author_x - subj_x - self.s(8.0)).max(0);
+        let subj_w = (hash_x - subj_x - self.s(8.0)).max(0);
 
         // --- заголовок таблицы ---
         p.text(
@@ -1322,6 +1338,13 @@ impl App {
                 TEXT_FAINT,
                 self.fonts.small,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            p.text(
+                "ID",
+                Rect::new(hash_x, g.center_head.y, hash_w, g.center_head.h),
+                TEXT_FAINT,
+                self.fonts.small,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             p.text(
                 "АВТОР",
@@ -1454,7 +1477,7 @@ impl App {
 
             let subject_end = subj_x + sw;
             let mut suffix_x = subject_end + self.s(8.0);
-            let chips_right = author_x - self.s(6.0);
+            let chips_right = hash_x - self.s(8.0);
             let chip_h = self.s(17.0);
             let mut chips_end = subject_end;
             let mut hidden = 0;
@@ -1520,7 +1543,7 @@ impl App {
                     subject_end
                 };
                 let lx = after + self.s(10.0);
-                if sw > 0 && lx + label_w <= author_x - self.s(8.0) {
+                if sw > 0 && lx + label_w <= hash_x - self.s(8.0) {
                     p.text(
                         label,
                         Rect::new(lx, y, label_w + self.s(2.0), rr.h),
@@ -1530,6 +1553,15 @@ impl App {
                     );
                 }
             }
+
+            // --- короткий ID ---
+            p.text(
+                &c.short,
+                Rect::new(hash_x, y, hash_w, rr.h),
+                TEXT_FAINT,
+                self.fonts.mono_small,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
 
             // --- автор и дата ---
             p.text(
