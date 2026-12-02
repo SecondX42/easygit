@@ -94,6 +94,7 @@ struct Geom {
     diff: Rect,
     diff_head: Rect,
     diff_body: Rect,
+    diff_side: bool,
     split_diff: Rect,
     btn_diff_close: Rect,
     refs_list: Rect,
@@ -155,6 +156,8 @@ pub struct App {
     diff_loading: bool,
     diff_scroll: f32,
     diff_h: f32,
+    /// 0 — ширина по умолчанию (доля центра), иначе — выбранная пользователем.
+    diff_w: f32,
     diff_heights: Vec<i32>,
     diff_heights_w: i32,
     diff_gen: u64,
@@ -218,6 +221,7 @@ impl App {
             diff_loading: false,
             diff_scroll: 0.0,
             diff_h: DIFF_DEFAULT,
+            diff_w: 0.0,
             diff_heights: Vec::new(),
             diff_heights_w: 0,
             diff_gen: 0,
@@ -689,38 +693,79 @@ impl App {
         let btn_close = Rect::new(ctrl_x + ctrl_w * 2, 0, ctrl_w, hh);
 
         let head_h = self.s(30.0);
-        let center_head = Rect::new(center.x, center.y, center.w, head_h);
-        // Нижняя панель центра — diff выбранного файла. Появляется только при
-        // достаточной высоте, иначе список истории остаётся на всю колонку.
-        let avail = (center.h - head_h).max(0);
-        let diff_on = self.diff_open && avail > self.s(DIFF_MIN + 60.0);
+        // Diff по умолчанию справа на всю высоту. Если окно узкое — падаем
+        // обратно на нижнюю панель, чтобы история не сжималась до нечитаемой.
+        let side = self.diff_open && center.w >= self.s(DIFF_SIDE_MIN);
+        let bottom = self.diff_open
+            && !side
+            && (center.h - head_h) > self.s(DIFF_MIN + 60.0);
+
+        let diff_min_w = self.s(DIFF_MIN_W);
+        let mut diff_w = 0;
         let mut diff_h = 0;
-        if diff_on {
+        let mut center_head = Rect::new(center.x, center.y, center.w, head_h);
+        let mut list = Rect::new(
+            center.x,
+            center.y + head_h,
+            center.w,
+            (center.h - head_h).max(0),
+        );
+
+        if side {
+            let max_w = (center.w - self.s(LIST_MIN_W)).max(diff_min_w);
+            let want = if self.diff_w > 0.0 {
+                self.s(self.diff_w)
+            } else {
+                ((center.w as f32 * DIFF_W_RATIO).round() as i32)
+                    .clamp(diff_min_w, self.s(DIFF_MAX_W))
+            };
+            diff_w = want
+                .clamp(diff_min_w.min(max_w), max_w.max(diff_min_w))
+                .min(center.w);
+            let list_w = (center.w - diff_w).max(0);
+            center_head = Rect::new(center.x, center.y, list_w, head_h);
+            list = Rect::new(
+                center.x,
+                center.y + head_h,
+                list_w,
+                (center.h - head_h).max(0),
+            );
+        } else if bottom {
+            let avail = (center.h - head_h).max(0);
             let max_diff = (avail - self.s(120.0)).max(0);
             diff_h = self
                 .s(self.diff_h)
                 .clamp(self.s(DIFF_MIN).min(max_diff), max_diff.max(self.s(DIFF_MIN)))
                 .min(avail);
+            list = Rect::new(
+                center.x,
+                center.y + head_h,
+                center.w,
+                (center.h - head_h - diff_h).max(0),
+            );
         }
-        let list = Rect::new(
-            center.x,
-            center.y + head_h,
-            center.w,
-            (center.h - head_h - diff_h).max(0),
-        );
-        let diff = Rect::new(center.x, list.bottom(), center.w, diff_h);
-        let split_diff = Rect::new(
-            center.x,
-            diff.y - self.s(2.0),
-            center.w,
-            if diff_h > 0 { self.s(4.0) } else { 0 },
-        );
-        let diff_head = Rect::new(diff.x, diff.y, diff.w, self.s(28.0).min(diff_h));
+
+        let diff = if side {
+            Rect::new(center.x + list.w, center.y, diff_w, center.h)
+        } else if bottom {
+            Rect::new(center.x, list.bottom(), center.w, diff_h)
+        } else {
+            Rect::new(0, 0, 0, 0)
+        };
+        let split_diff = if side {
+            Rect::new(diff.x - self.s(3.0), diff.y, self.s(6.0), diff.h)
+        } else if bottom {
+            Rect::new(center.x, diff.y - self.s(2.0), center.w, self.s(4.0))
+        } else {
+            Rect::new(0, 0, 0, 0)
+        };
+        let diff_head_h = if diff.h > 0 { self.s(28.0).min(diff.h) } else { 0 };
+        let diff_head = Rect::new(diff.x, diff.y, diff.w, diff_head_h);
         let diff_body = Rect::new(
             diff.x,
-            diff.y + self.s(28.0),
+            diff.y + diff_head_h,
             diff.w,
-            (diff_h - self.s(28.0)).max(0),
+            (diff.h - diff_head_h).max(0),
         );
         let btn_diff_close = Rect::new(
             diff.right() - self.s(34.0),
@@ -750,6 +795,7 @@ impl App {
             diff,
             diff_head,
             diff_body,
+            diff_side: side,
             split_diff,
             btn_diff_close,
             refs_list: Rect::new(
@@ -1291,10 +1337,12 @@ impl App {
         }
         if g.diff.h > 0 {
             let hot_d = self.hover == Hover::SplitDiff || matches!(self.drag, Some(Drag::SplitDiff));
-            p.fill(
-                Rect::new(g.diff.x, g.diff.y, g.diff.w, 1),
-                if hot_d { ACCENT } else { LINE },
-            );
+            let line = if hot_d { ACCENT } else { LINE };
+            if g.diff_side {
+                p.fill(Rect::new(g.diff.x, g.diff.y, 1, g.diff.h), line);
+            } else {
+                p.fill(Rect::new(g.diff.x, g.diff.y, g.diff.w, 1), line);
+            }
         }
     }
 
@@ -1503,10 +1551,18 @@ impl App {
         let graph_w = (lane_w * self.lanes.max(1) as f32).round() as i32 + self.s(10.0);
         let gutter_w = pad + graph_w;
 
-        let date_w = self.s(68.0);
-        let author_w = self.s(140.0).min(list.w / 5);
+        // При узкой истории (diff справа) колонки автора и даты убираем
+        // по очереди, чтобы сообщению осталось разумное место.
+        let show_date = list.w >= self.s(780.0);
+        let show_author = list.w >= self.s(620.0);
+        let date_w = if show_date { self.s(68.0) } else { 0 };
+        let author_w = if show_author {
+            self.s(140.0).min(list.w / 5)
+        } else {
+            0
+        };
         let date_x = list.right() - pad - self.s(14.0) - date_w;
-        let author_x = date_x - author_w - self.s(10.0);
+        let author_x = date_x - author_w - if show_author { self.s(10.0) } else { 0 };
         let hash_w = self.s(54.0);
         let hash_x = author_x - hash_w - self.s(10.0);
         let subj_x = list.x + gutter_w + self.s(10.0);
@@ -1527,7 +1583,7 @@ impl App {
                 Rect::new(
                     list.x + self.s(78.0),
                     g.center_head.y,
-                    (author_x - list.x - self.s(90.0)).max(0),
+                    (hash_x - list.x - self.s(90.0)).max(0),
                     g.center_head.h,
                 ),
                 TEXT_FAINT,
@@ -1541,22 +1597,29 @@ impl App {
                 self.fonts.small,
                 DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
-            p.text(
-                "АВТОР",
-                Rect::new(author_x, g.center_head.y, author_w, g.center_head.h),
-                TEXT_FAINT,
-                self.fonts.small,
-                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-            p.text(
-                "ДАТА",
-                Rect::new(date_x, g.center_head.y, date_w, g.center_head.h),
-                TEXT_FAINT,
-                self.fonts.small,
-                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
+            if show_author {
+                p.text(
+                    "АВТОР",
+                    Rect::new(author_x, g.center_head.y, author_w, g.center_head.h),
+                    TEXT_FAINT,
+                    self.fonts.small,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
+            if show_date {
+                p.text(
+                    "ДАТА",
+                    Rect::new(date_x, g.center_head.y, date_w, g.center_head.h),
+                    TEXT_FAINT,
+                    self.fonts.small,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
         }
-        p.fill(Rect::new(g.center.x, g.center_head.bottom() - 1, g.center.w, 1), LINE_SOFT);
+        p.fill(
+            Rect::new(g.center.x, g.center_head.bottom() - 1, g.center_head.w, 1),
+            LINE_SOFT,
+        );
 
         // «рельса» графа — чуть темнее фона, чтобы граф читался отдельно от текста
         p.fill(Rect::new(list.x, list.y, gutter_w, list.h), mix(PANEL_2, BG, 0.55));
@@ -1759,20 +1822,24 @@ impl App {
             );
 
             // --- автор и дата ---
-            p.text(
-                &c.author,
-                Rect::new(author_x, y, author_w, rr.h),
-                TEXT_FAINT,
-                self.fonts.small,
-                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            p.text(
-                &util::relative_short(c.time),
-                Rect::new(date_x, y, date_w, rr.h),
-                TEXT_FAINT,
-                self.fonts.small,
-                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+            if show_author {
+                p.text(
+                    &c.author,
+                    Rect::new(author_x, y, author_w, rr.h),
+                    TEXT_FAINT,
+                    self.fonts.small,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            if show_date {
+                p.text(
+                    &util::relative_short(c.time),
+                    Rect::new(date_x, y, date_w, rr.h),
+                    TEXT_FAINT,
+                    self.fonts.small,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
         }
 
         p.unclip(saved);
@@ -2111,7 +2178,11 @@ impl App {
         let pane = g.diff;
         p.fill(pane, PANEL_2);
         p.fill(g.diff_head, PANEL);
-        p.fill(Rect::new(pane.x, pane.y, pane.w, 1), LINE);
+        if g.diff_side {
+            p.fill(Rect::new(pane.x, pane.y, 1, pane.h), LINE);
+        } else {
+            p.fill(Rect::new(pane.x, pane.y, pane.w, 1), LINE);
+        }
 
         let pad = self.s(PAD);
         let hh = g.diff_head.h;
@@ -2482,14 +2553,24 @@ impl App {
                     self.refs_h = logical.clamp(REFS_MIN.min(max), max);
                 }
                 Drag::SplitDiff => {
-                    let bottom = (self.ch - self.s(FOOTER_H)) as f32;
-                    let logical = (bottom - y as f32) / self.scale;
-                    let body = (self.ch as f32
-                        - self.s(HEADER_H) as f32
-                        - self.s(FOOTER_H) as f32)
-                        / self.scale;
-                    let max = (body - 30.0 - 120.0).max(DIFF_MIN);
-                    self.diff_h = logical.clamp(DIFF_MIN, max);
+                    if g.diff_side {
+                        let logical = (self.cw - x) as f32 / self.scale;
+                        let left = self
+                            .s(self.left_w)
+                            .clamp(self.s(LEFT_MIN), self.s(LEFT_MAX));
+                        let center_w = (self.cw - left) as f32;
+                        let max = (center_w / self.scale - LIST_MIN_W).max(DIFF_MIN_W);
+                        self.diff_w = logical.clamp(DIFF_MIN_W, max);
+                    } else {
+                        let bottom = (self.ch - self.s(FOOTER_H)) as f32;
+                        let logical = (bottom - y as f32) / self.scale;
+                        let body = (self.ch as f32
+                            - self.s(HEADER_H) as f32
+                            - self.s(FOOTER_H) as f32)
+                            / self.scale;
+                        let max = (body - 30.0 - 120.0).max(DIFF_MIN);
+                        self.diff_h = logical.clamp(DIFF_MIN, max);
+                    }
                     self.clamp_scroll();
                 }
                 Drag::ThumbMain { grab_y, scroll0, thumb_h } => {
@@ -2618,7 +2699,14 @@ impl App {
     pub fn cursor_kind(&self) -> usize {
         match self.hover {
             Hover::SplitL => IDC_SIZEWE,
-            Hover::SplitH | Hover::SplitDiff => IDC_SIZENS,
+            Hover::SplitH => IDC_SIZENS,
+            Hover::SplitDiff => {
+                if self.geom().diff_side {
+                    IDC_SIZEWE
+                } else {
+                    IDC_SIZENS
+                }
+            }
             Hover::BtnOpen
             | Hover::BtnRefresh
             | Hover::BtnMin

@@ -72,4 +72,10 @@ pub const REFS_MIN: f32 = 140.0;
 pub const DETAILS_MIN: f32 = 200.0;
 pub const DIFF_MIN: f32 = 150.0;
 pub const DIFF_DEFAULT: f32 = 340.0;
+pub const DIFF_W_RATIO: f32 = 0.45;
+pub const DIFF_MIN_W: f32 = 320.0;
+pub const DIFF_MAX_W: f32 = 720.0;
+pub const LIST_MIN_W: f32 = 380.0;
+/// Минимальная ширина центра, при которой diff показывается справа, а не снизу.
+pub const DIFF_SIDE_MIN: f32 = 760.0;
 pub const PAD: f32 = 12.0;
