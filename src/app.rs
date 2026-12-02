@@ -61,6 +61,7 @@ enum Hover {
     ThumbMain,
     ThumbDetails,
     ThumbDiff,
+    MiniDiff,
     CopyHash,
     EmptyOpen,
 }
@@ -72,6 +73,7 @@ enum Drag {
     ThumbMain { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDetails { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDiff { grab_y: i32, scroll0: f32, thumb_h: i32 },
+    MiniDiff,
 }
 
 struct Geom {
@@ -128,6 +130,8 @@ pub struct App {
     diff_heights: Vec<i32>,
     diff_heights_w: i32,
     diff_gen: u64,
+    /// Прокрутить к первой правке после загрузки diff (файл показан целиком).
+    diff_jump: bool,
     /// 0 — высота истории по умолчанию (доля левой колонки).
     list_h: f32,
 
@@ -186,6 +190,7 @@ impl App {
             diff_heights: Vec::new(),
             diff_heights_w: 0,
             diff_gen: 0,
+            diff_jump: false,
             list_h: 0.0,
             dpi,
             scale: dpi as f32 / 96.0,
@@ -389,6 +394,7 @@ impl App {
         self.diff_error = None;
         self.diff_loading = true;
         self.diff_scroll = 0.0;
+        self.diff_jump = false;
         self.diff_heights.clear();
         self.diff_heights_w = 0;
         self.diff_gen += 1;
@@ -414,6 +420,7 @@ impl App {
         self.diff_path = None;
         self.diff_loading = false;
         self.diff_scroll = 0.0;
+        self.diff_jump = false;
         self.diff_heights.clear();
         self.diff_heights_w = 0;
         self.diff_gen += 1;
@@ -521,6 +528,7 @@ impl App {
                         }
                     }
                     self.diff_scroll = 0.0;
+                    self.diff_jump = self.diff.is_some();
                     self.invalidate();
                 }
             }
@@ -645,7 +653,7 @@ impl App {
 
         let diff = Rect::new(center.right(), top, diff_w, body_h);
         let split_diff = Rect::new(diff.x - self.s(3.0), diff.y, self.s(6.0), diff.h);
-        let diff_head_h = self.s(28.0).min(diff.h);
+        let diff_head_h = self.s(44.0).min(diff.h);
         let diff_head = Rect::new(diff.x, diff.y, diff.w, diff_head_h);
         let diff_body = Rect::new(
             diff.x,
@@ -706,6 +714,31 @@ impl App {
         Some((track, Rect::new(track.x, ty as i32, track.w, th as i32)))
     }
 
+    /// Миникарта diff: узкая полоса слева от скроллбара. Видна, только когда
+    /// содержимое длиннее области и высоты строк уже измерены.
+    fn mini_rect(&self, body: Rect) -> Option<Rect> {
+        if self.diff.is_none() || body.h < self.s(80.0) {
+            return None;
+        }
+        if self.diff_content_h() <= body.h as f32 {
+            return None;
+        }
+        Some(Rect::new(
+            body.right() - self.s(22.0),
+            body.y + self.s(4.0),
+            self.s(12.0),
+            (body.h - self.s(8.0)).max(1),
+        ))
+    }
+
+    fn mini_scroll_to(&mut self, y: i32, g: &Geom) {
+        let Some(mm) = self.mini_rect(g.diff_body) else { return };
+        let content = self.diff_content_h();
+        let maxs = (content - g.diff_body.h as f32).max(0.0);
+        let ratio = ((y - mm.y) as f32 / mm.h.max(1) as f32).clamp(0.0, 1.0);
+        self.diff_scroll = (ratio * content - g.diff_body.h as f32 * 0.5).clamp(0.0, maxs);
+    }
+
     fn hit_test(&self, x: i32, y: i32) -> Hover {
         let g = self.geom();
         if g.btn_close.contains(x, y) {
@@ -763,6 +796,11 @@ impl App {
                 return Hover::BtnDiffClose;
             }
             if g.diff.contains(x, y) {
+                if let Some(mm) = self.mini_rect(g.diff_body) {
+                    if mm.contains(x, y) {
+                        return Hover::MiniDiff;
+                    }
+                }
                 let content = self.diff_content_h();
                 if let Some((_, thumb)) = self.scrollbar(g.diff_body, content, self.diff_scroll) {
                     let zone = Rect::new(
@@ -1179,11 +1217,13 @@ impl App {
         let graph_w = (lane_w * self.lanes.max(1) as f32).round() as i32 + self.s(10.0);
         let gutter_w = pad + graph_w;
 
-        // При узкой истории (diff справа) колонки автора и даты убираем
-        // по очереди, чтобы сообщению осталось разумное место.
-        let show_date = list.w >= self.s(780.0);
-        let show_author = list.w >= self.s(620.0);
+        // При узкой истории (diff справа) колонки скрываются по очереди, чтобы
+        // сообщению осталось разумное место. Точное время — сразу после ID.
+        let show_date = list.w >= self.s(760.0);
+        let show_author = list.w >= self.s(600.0);
+        let show_time = list.w >= self.s(430.0);
         let date_w = if show_date { self.s(68.0) } else { 0 };
+        let time_w = if show_time { self.s(88.0) } else { 0 };
         let author_w = if show_author {
             self.s(140.0).min(list.w / 5)
         } else {
@@ -1191,8 +1231,9 @@ impl App {
         };
         let date_x = list.right() - pad - self.s(14.0) - date_w;
         let author_x = date_x - author_w - if show_author { self.s(10.0) } else { 0 };
+        let time_x = author_x - time_w - if show_time { self.s(10.0) } else { 0 };
         let hash_w = self.s(54.0);
-        let hash_x = author_x - hash_w - self.s(10.0);
+        let hash_x = time_x - hash_w - self.s(10.0);
         let subj_x = list.x + gutter_w + self.s(10.0);
         let subj_w = (hash_x - subj_x - self.s(8.0)).max(0);
 
@@ -1229,6 +1270,15 @@ impl App {
                 p.text(
                     "АВТОР",
                     Rect::new(author_x, g.center_head.y, author_w, g.center_head.h),
+                    TEXT_FAINT,
+                    self.fonts.small,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
+            if show_time {
+                p.text(
+                    "ВРЕМЯ",
+                    Rect::new(time_x, g.center_head.y, time_w, g.center_head.h),
                     TEXT_FAINT,
                     self.fonts.small,
                     DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1448,6 +1498,17 @@ impl App {
                 self.fonts.mono_small,
                 DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
+
+            // --- точное время коммита ---
+            if show_time {
+                p.text(
+                    &util::compact_time(c.time),
+                    Rect::new(time_x, y, time_w, rr.h),
+                    TEXT_FAINT,
+                    self.fonts.mono_small,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
 
             // --- автор и дата ---
             if show_author {
@@ -1809,29 +1870,73 @@ impl App {
 
         let pad = self.s(PAD);
         let hh = g.diff_head.h;
-
-        let label = "ИЗМЕНЕНИЯ ФАЙЛА";
-        let lw = p.text_width(label, self.fonts.small);
-        p.text(
-            label,
-            Rect::new(pane.x + pad, g.diff_head.y, lw + 2, hh),
-            TEXT_FAINT,
-            self.fonts.small,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-
-        let path = self.diff_path.clone().unwrap_or_default();
-        let px = pane.x + pad + lw + self.s(12.0);
-        let pv_w = (g.btn_diff_close.x - self.s(12.0) - px).max(0);
-        p.text(
-            &path,
-            Rect::new(px, g.diff_head.y, pv_w, hh),
-            TEXT_DIM,
-            self.fonts.ui,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-
+        let top_h = self.s(22.0);
         let has_file = self.diff_path.is_some();
+        let right = g.btn_diff_close.x - self.s(12.0);
+
+        // статистика +/− — первая строка, справа
+        let mut stats_left = right;
+        if let Some(d) = &self.diff {
+            let rem = format!("−{}", d.removed);
+            let add = format!("+{}", d.added);
+            let rw = p.text_width(&rem, self.fonts.small);
+            let aw = p.text_width(&add, self.fonts.small);
+            p.text(
+                &rem,
+                Rect::new(right - rw, g.diff_head.y + self.s(1.0), rw + 1, top_h),
+                if d.removed > 0 { RED } else { TEXT_FAINT },
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            p.text(
+                &add,
+                Rect::new(
+                    right - rw - self.s(10.0) - aw,
+                    g.diff_head.y + self.s(1.0),
+                    aw + 1,
+                    top_h,
+                ),
+                if d.added > 0 { GREEN } else { TEXT_FAINT },
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            stats_left = right - rw - self.s(10.0) - aw - self.s(10.0);
+        }
+
+        let info_right = (stats_left - self.s(8.0)).max(pane.x + pad);
+        if let Some(path) = &self.diff_path {
+            // Название файла — обычным шрифтом, полный путь — мельче и темнее.
+            let name = file_name(path);
+            p.text(
+                &name,
+                Rect::new(pane.x + pad, g.diff_head.y + self.s(1.0), (info_right - pane.x - pad).max(0), top_h),
+                TEXT,
+                self.fonts.ui,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let path_y = g.diff_head.y + self.s(20.0);
+            p.text(
+                path,
+                Rect::new(
+                    pane.x + pad,
+                    path_y,
+                    (g.diff_head.w - pad * 2).max(0),
+                    (g.diff_head.bottom() - path_y - self.s(2.0)).max(0),
+                ),
+                TEXT_FAINT,
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        } else {
+            p.text(
+                "ИЗМЕНЕНИЯ ФАЙЛА",
+                Rect::new(pane.x + pad, g.diff_head.y, (info_right - pane.x - pad).max(0), hh),
+                TEXT_FAINT,
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
+
         if has_file {
             let close_hot = self.hover == Hover::BtnDiffClose;
             if close_hot {
@@ -1844,28 +1949,6 @@ impl App {
             let lw2 = 1.2;
             p.line((cx - d) as f32, (cy - d) as f32, (cx + d) as f32, (cy + d) as f32, lw2, cc);
             p.line((cx + d) as f32, (cy - d) as f32, (cx - d) as f32, (cy + d) as f32, lw2, cc);
-        }
-
-        if let Some(d) = &self.diff {
-            let rem = format!("−{}", d.removed);
-            let add = format!("+{}", d.added);
-            let rw = p.text_width(&rem, self.fonts.small);
-            let aw = p.text_width(&add, self.fonts.small);
-            let right = g.btn_diff_close.x - self.s(12.0);
-            p.text(
-                &rem,
-                Rect::new(right - rw, g.diff_head.y, rw + 1, hh),
-                if d.removed > 0 { RED } else { TEXT_FAINT },
-                self.fonts.small,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-            p.text(
-                &add,
-                Rect::new(right - rw - self.s(10.0) - aw, g.diff_head.y, aw + 1, hh),
-                if d.added > 0 { GREEN } else { TEXT_FAINT },
-                self.fonts.small,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
         }
 
         let body = g.diff_body;
@@ -1933,12 +2016,36 @@ impl App {
 
         let gutter = self.s(86.0);
         let text_x = body.x + gutter;
-        let text_w = (body.right() - self.s(18.0) - text_x).max(0);
+        // Место под миникарту и скроллбар резервируем сразу: иначе на первом
+        // кадре содержимое ещё не измерено и панель успела бы «прыгнуть».
+        let reserve = self.diff.is_some() && body.h >= self.s(80.0);
+        let text_w = (body.right()
+            - if reserve { self.s(34.0) } else { self.s(18.0) }
+            - text_x)
+            .max(0);
         self.ensure_diff_heights(p, text_w);
+        let mini = self.mini_rect(body);
         let content = self.diff_content_h();
         let maxs = (content - body.h as f32).max(0.0);
         if self.diff_scroll > maxs {
             self.diff_scroll = maxs;
+        }
+        // После загрузки прыгаем к первой правке: файл показан целиком, и начало
+        // файла далеко не всегда то место, ради которого его открыли.
+        if self.diff_jump {
+            let mut off = 0.0f32;
+            let mut target = 0.0f32;
+            if let Some(d) = &self.diff {
+                for (i, line) in d.lines.iter().enumerate() {
+                    if matches!(line.kind, DiffKind::Add | DiffKind::Del) {
+                        target = off;
+                        break;
+                    }
+                    off += self.diff_heights.get(i).copied().unwrap_or(0) as f32;
+                }
+            }
+            self.diff_scroll = (target - body.h as f32 * 0.15).clamp(0.0, maxs);
+            self.diff_jump = false;
         }
 
         let Some(d) = &self.diff else { return };
@@ -2023,6 +2130,10 @@ impl App {
         }
         p.unclip(saved);
 
+        if let Some(mm) = mini {
+            self.draw_minimap(p, mm, body, content);
+        }
+
         if let Some((track, thumb)) = self.scrollbar(body, content, self.diff_scroll) {
             p.round(track, self.s(3.0) as f32, mix(SCROLL_THUMB, PANEL_2, 0.5));
             let hot = self.hover == Hover::ThumbDiff;
@@ -2033,6 +2144,66 @@ impl App {
             );
         }
     }
+
+    /// Узкая полоса справа: весь файл сверху вниз, правки — цветными штрихами,
+    /// текущее окно просмотра — рамкой. Клик/перетаскивание перематывают diff.
+    fn draw_minimap(&self, p: &mut Painter, mm: Rect, body: Rect, content: f32) {
+        let Some(d) = &self.diff else { return };
+        p.round(mm, self.s(3.0) as f32, mix(SCROLL_THUMB, PANEL_2, 0.35));
+
+        let rows = mm.h.max(1) as usize;
+        let mut marks = vec![0u8; rows];
+        let mut y = 0.0f32;
+        for (i, line) in d.lines.iter().enumerate() {
+            let h = self.diff_heights.get(i).copied().unwrap_or(0) as f32;
+            let flag = match line.kind {
+                DiffKind::Add => 1u8,
+                DiffKind::Del => 2u8,
+                DiffKind::Hunk => 4u8,
+                _ => 0u8,
+            };
+            if flag != 0 && content > 0.0 && h > 0.0 {
+                let r0 = ((y / content) * rows as f32).floor() as i32;
+                let r1 = (((y + h) / content) * rows as f32).ceil() as i32;
+                let r0 = r0.clamp(0, rows as i32 - 1) as usize;
+                let r1 = r1.clamp(r0 as i32 + 1, rows as i32) as usize;
+                for m in marks.iter_mut().take(r1).skip(r0) {
+                    *m |= flag;
+                }
+            }
+            y += h;
+        }
+
+        let inner = (mm.w - self.s(4.0)).max(1);
+        for (r, &m) in marks.iter().enumerate() {
+            if m == 0 {
+                continue;
+            }
+            let c = if m & 1 != 0 {
+                GREEN
+            } else if m & 2 != 0 {
+                RED
+            } else {
+                mix(ACCENT, PANEL_2, 0.5)
+            };
+            p.fill(Rect::new(mm.x + self.s(2.0), mm.y + r as i32, inner, 1), c);
+        }
+
+        let vh = ((body.h as f32 / content) * mm.h as f32)
+            .max(self.s(16.0) as f32)
+            .min(mm.h as f32);
+        let maxs = (content - body.h as f32).max(1.0);
+        let voff = (self.diff_scroll / maxs * (mm.h as f32 - vh)).clamp(0.0, mm.h as f32 - vh);
+        let vp = Rect::new(
+            mm.x,
+            mm.y + voff.round() as i32,
+            mm.w,
+            vh.round() as i32,
+        );
+        let hot = self.hover == Hover::MiniDiff;
+        let vc = if hot { ACCENT } else { mix(ACCENT, PANEL_2, 0.35) };
+        p.round_stroke(vp, self.s(2.0) as f32, 1.0, vc);
+    }
 }
 
 fn strip_subject(body: &str, subject: &str) -> String {
@@ -2042,6 +2213,11 @@ fn strip_subject(body: &str, subject: &str) -> String {
     } else {
         body.to_string()
     }
+}
+
+/// Имя файла без каталогов — для шапки diff.
+fn file_name(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -2114,6 +2290,13 @@ impl App {
                     unsafe {
                         SetCapture(self.hwnd);
                     }
+                }
+            }
+            Hover::MiniDiff => {
+                self.mini_scroll_to(y, &g);
+                self.drag = Some(Drag::MiniDiff);
+                unsafe {
+                    SetCapture(self.hwnd);
                 }
             }
             Hover::ThumbMain => {
@@ -2205,6 +2388,7 @@ impl App {
                         self.diff_scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
                     }
                 }
+                Drag::MiniDiff => self.mini_scroll_to(y, &g),
             }
             self.invalidate();
             return;
@@ -2302,6 +2486,7 @@ impl App {
             | Hover::EmptyOpen
             | Hover::FileRow(_)
             | Hover::CopyHash
+            | Hover::MiniDiff
             | Hover::Row(_) => IDC_HAND,
             _ => IDC_ARROW,
         }

@@ -393,27 +393,50 @@ pub fn details(root: &str, hash: &str, merge: bool) -> Result<Detail, String> {
 }
 
 const DIFF_LIMIT: usize = 8000;
+const DIFF_LIMIT_FULL: usize = 20000;
+/// Файлы больше этого (в байтах) показываем только с контекстом: полный текст
+/// такого файла не нужен, а память и время на его разбор уже заметны.
+const FULL_FILE_MAX: u64 = 1_500_000;
+
+fn blob_size(root: &str, spec: &str) -> Option<u64> {
+    let out = run(Some(root), &["cat-file", "-s", spec]).ok()?;
+    decode(&out).trim().parse().ok()
+}
 
 /// Unified-diff одного файла в коммите. Для переименований передаём и старый
 /// путь: pathspec по новому имени не всегда находит пару для `-M`.
+///
+/// По умолчанию запрашиваем файл целиком (`--unified` с огромным контекстом):
+/// так в панели виден весь файл, а изменения лишь подсвечены. Для больших
+/// файлов откатываемся к обычным трём строкам контекста.
 pub fn diff(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Result<Diff, String> {
-    let out = match diff_raw(root, hash, path, old_path) {
+    let full = blob_size(root, &format!("{hash}:{path}"))
+        .map(|n| n <= FULL_FILE_MAX)
+        .unwrap_or(true);
+    let limit = if full { DIFF_LIMIT_FULL } else { DIFF_LIMIT };
+    let out = match diff_raw(root, hash, path, old_path, full) {
         Ok(o) if !o.is_empty() => o,
         other => {
             if let Some(old) = old_path.filter(|o| *o != path) {
-                if let Ok(o) = diff_raw(root, hash, old, None) {
+                if let Ok(o) = diff_raw(root, hash, old, None, full) {
                     if !o.is_empty() {
-                        return Ok(parse_diff(&decode(&o)));
+                        return Ok(parse_diff(&decode(&o), limit));
                     }
                 }
             }
             other?
         }
     };
-    Ok(parse_diff(&decode(&out)))
+    Ok(parse_diff(&decode(&out), limit))
 }
 
-fn diff_raw(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Result<Vec<u8>, String> {
+fn diff_raw(
+    root: &str,
+    hash: &str,
+    path: &str,
+    old_path: Option<&str>,
+    full: bool,
+) -> Result<Vec<u8>, String> {
     let mut args: Vec<String> = vec![
         "-c".into(),
         "core.quotepath=false".into(),
@@ -421,7 +444,7 @@ fn diff_raw(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Resul
         "--no-color".into(),
         "--no-ext-diff".into(),
         "--format=".into(),
-        "--unified=3".into(),
+        format!("--unified={}", if full { 1_000_000 } else { 3 }),
         "-M".into(),
         hash.into(),
         "--".into(),
@@ -450,13 +473,13 @@ fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
     None
 }
 
-fn parse_diff(text: &str) -> Diff {
+fn parse_diff(text: &str, limit: usize) -> Diff {
     let mut d = Diff::default();
     let mut in_hunk = false;
     let (mut old_n, mut new_n) = (0u32, 0u32);
 
     for raw in text.lines() {
-        if d.lines.len() >= DIFF_LIMIT {
+        if d.lines.len() >= limit {
             d.truncated = true;
             break;
         }

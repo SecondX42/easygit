@@ -60,6 +60,17 @@ pub fn absolute(ts: i64) -> String {
     )
 }
 
+/// Компактная метка для колонки времени: «12.03 14:22», а для другого года —
+/// «12.03.24» (коммиты годовалой давности редко нужны по минутам).
+pub fn compact_time(ts: i64) -> String {
+    let st = local_time(ts);
+    if st.wYear == local_time(now_unix()).wYear {
+        format!("{:02}.{:02} {:02}:{:02}", st.wDay, st.wMonth, st.wHour, st.wMinute)
+    } else {
+        format!("{:02}.{:02}.{:02}", st.wDay, st.wMonth, st.wYear % 100)
+    }
+}
+
 pub fn local_time(ts: i64) -> SYSTEMTIME {
     // unix -> FILETIME
     let ft_ticks: u64 = (ts as u64 + 11_644_473_600) * 10_000_000;
