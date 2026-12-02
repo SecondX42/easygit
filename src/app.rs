@@ -52,6 +52,9 @@ enum Hover {
     AllRefs,
     BtnOpen,
     BtnRefresh,
+    BtnMin,
+    BtnMax,
+    BtnClose,
     SplitL,
     SplitH,
     ThumbMain,
@@ -84,6 +87,9 @@ struct Geom {
     refs_list: Rect,
     btn_open: Rect,
     btn_refresh: Rect,
+    btn_min: Rect,
+    btn_max: Rect,
+    btn_close: Rect,
     empty_open: Rect,
 }
 
@@ -559,8 +565,18 @@ impl App {
         let btn_open_w = self.s(128.0);
         let btn_ref_w = self.s(96.0);
         let btn_y = self.s(9.0);
-        let btn_open = Rect::new(self.cw - self.s(PAD) - btn_open_w, btn_y, btn_open_w, btn_h);
+        let ctrl_w = self.s(46.0);
+        let ctrl_x = self.cw - ctrl_w * 3;
+        let btn_open = Rect::new(
+            ctrl_x - self.s(10.0) - btn_open_w,
+            btn_y,
+            btn_open_w,
+            btn_h,
+        );
         let btn_refresh = Rect::new(btn_open.x - self.s(8.0) - btn_ref_w, btn_y, btn_ref_w, btn_h);
+        let btn_min = Rect::new(ctrl_x, 0, ctrl_w, hh);
+        let btn_max = Rect::new(ctrl_x + ctrl_w, 0, ctrl_w, hh);
+        let btn_close = Rect::new(ctrl_x + ctrl_w * 2, 0, ctrl_w, hh);
 
         let center_head = Rect::new(center.x, center.y, center.w, self.s(30.0));
         let list = Rect::new(center.x, center.y + self.s(30.0), center.w, (center.h - self.s(30.0)).max(0));
@@ -591,6 +607,9 @@ impl App {
             ),
             btn_open,
             btn_refresh,
+            btn_min,
+            btn_max,
+            btn_close,
             empty_open,
         }
     }
@@ -711,6 +730,15 @@ impl App {
 
     fn hit_test(&self, x: i32, y: i32) -> Hover {
         let g = self.geom();
+        if g.btn_close.contains(x, y) {
+            return Hover::BtnClose;
+        }
+        if g.btn_max.contains(x, y) {
+            return Hover::BtnMax;
+        }
+        if g.btn_min.contains(x, y) {
+            return Hover::BtnMin;
+        }
         if self.repo.is_none() {
             if g.empty_open.contains(x, y) {
                 return Hover::EmptyOpen;
@@ -960,6 +988,80 @@ impl App {
         if self.repo.is_some() {
             self.draw_button(p, g.btn_refresh, "Обновить", self.hover == Hover::BtnRefresh);
         }
+        self.draw_caption_buttons(p, g);
+    }
+
+    fn draw_caption_buttons(&self, p: &mut Painter, g: &Geom) {
+        let min_hot = self.hover == Hover::BtnMin;
+        let max_hot = self.hover == Hover::BtnMax;
+        let close_hot = self.hover == Hover::BtnClose;
+
+        let hover_bg = |r: Rect| Rect::new(r.x, r.y, r.w, (r.h - 1).max(0));
+        if min_hot {
+            p.fill(hover_bg(g.btn_min), BTN_HOVER);
+        }
+        if max_hot {
+            p.fill(hover_bg(g.btn_max), BTN_HOVER);
+        }
+        if close_hot {
+            p.fill(hover_bg(g.btn_close), CLOSE_HOVER);
+        }
+
+        let icon = |hot: bool| if hot { TEXT } else { TEXT_DIM };
+        let w = self.s(1.0) as f32;
+        let cy = g.btn_min.y + g.btn_min.h / 2;
+
+        let cx = g.btn_min.x + g.btn_min.w / 2;
+        p.line(
+            (cx - self.s(5.0)) as f32,
+            cy as f32,
+            (cx + self.s(5.0)) as f32,
+            cy as f32,
+            w,
+            icon(min_hot),
+        );
+
+        let cx = g.btn_max.x + g.btn_max.w / 2;
+        if unsafe { IsZoomed(self.hwnd) } != 0 {
+            p.round_stroke(
+                Rect::new(cx - self.s(2.0), cy - self.s(5.0), self.s(7.0), self.s(7.0)),
+                0.0,
+                w,
+                icon(max_hot),
+            );
+            p.round_stroke(
+                Rect::new(cx - self.s(5.0), cy - self.s(2.0), self.s(7.0), self.s(7.0)),
+                0.0,
+                w,
+                icon(max_hot),
+            );
+        } else {
+            p.round_stroke(
+                Rect::new(cx - self.s(5.0), cy - self.s(5.0), self.s(10.0), self.s(10.0)),
+                0.0,
+                w,
+                icon(max_hot),
+            );
+        }
+
+        let cx = g.btn_close.x + g.btn_close.w / 2;
+        let d = self.s(4.0);
+        p.line(
+            (cx - d) as f32,
+            (cy - d) as f32,
+            (cx + d) as f32,
+            (cy + d) as f32,
+            w,
+            icon(close_hot),
+        );
+        p.line(
+            (cx + d) as f32,
+            (cy - d) as f32,
+            (cx - d) as f32,
+            (cy + d) as f32,
+            w,
+            icon(close_hot),
+        );
     }
 
     fn draw_button(&self, p: &mut Painter, r: Rect, label: &str, hot: bool) {
@@ -1198,9 +1300,6 @@ impl App {
         let author_x = date_x - author_w - self.s(10.0);
         let subj_x = list.x + gutter_w + self.s(10.0);
         let subj_w = (author_x - subj_x - self.s(8.0)).max(0);
-        let chips_max = (subj_w as f32 * 0.55)
-            .min(self.s(240.0) as f32)
-            .max(self.s(70.0) as f32) as i32;
 
         // --- заголовок таблицы ---
         p.text(
@@ -1343,17 +1442,27 @@ impl App {
                 p.circle(nx, ym, self.s(3.7) as f32, col);
             }
 
-            // --- метки (ветки/теги) прямо перед сообщением ---
-            let mut chip_x = subj_x;
-            let chips_right = subj_x + chips_max;
+            // --- сообщение, затем метки и пометка слияния ---
+            let sw = (p.text_width(&c.subject, self.fonts.ui) + self.s(2.0)).min(subj_w);
+            p.text(
+                &c.subject,
+                Rect::new(subj_x, y, sw, rr.h),
+                TEXT,
+                self.fonts.ui,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
+            let subject_end = subj_x + sw;
+            let mut suffix_x = subject_end + self.s(8.0);
+            let chips_right = author_x - self.s(6.0);
             let chip_h = self.s(17.0);
-            let mut chips_end = subj_x;
+            let mut chips_end = subject_end;
             let mut hidden = 0;
             let mut shown = 0;
             for chip in &c.chips {
                 let tw = p.text_width(&chip.text, self.fonts.small).min(self.s(130.0));
                 let cw = tw + self.s(21.0);
-                if chip_x + cw > chips_right || shown >= 2 {
+                if suffix_x + cw > chips_right || shown >= 2 {
                     hidden += 1;
                     continue;
                 }
@@ -1361,7 +1470,7 @@ impl App {
                     ChipKind::Local | ChipKind::Remote => (tint(lane, PANEL_2, 0.18), lane),
                     ChipKind::Tag => (tint(YELLOW, PANEL_2, 0.16), YELLOW),
                 };
-                let cr = Rect::new(chip_x, y + (rr.h - chip_h) / 2, cw, chip_h);
+                let cr = Rect::new(suffix_x, y + (rr.h - chip_h) / 2, cw, chip_h);
                 p.round(cr, self.s(4.0) as f32, bg);
                 p.circle(
                     (cr.x + self.s(7.0)) as f32,
@@ -1381,15 +1490,15 @@ impl App {
                     self.fonts.small,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                chips_end = chip_x + cw;
-                chip_x = chips_end + self.s(4.0);
+                chips_end = suffix_x + cw;
+                suffix_x = chips_end + self.s(4.0);
                 shown += 1;
             }
             if hidden > 0 {
                 let label = format!("+{hidden}");
                 let w2 = p.text_width(&label, self.fonts.small) + self.s(12.0);
-                if chip_x + w2 <= chips_right {
-                    let cr = Rect::new(chip_x, y + (rr.h - chip_h) / 2, w2, chip_h);
+                if suffix_x + w2 <= chips_right {
+                    let cr = Rect::new(suffix_x, y + (rr.h - chip_h) / 2, w2, chip_h);
                     p.round(cr, self.s(4.0) as f32, mix(TEXT_FAINT, PANEL_2, 0.22));
                     p.text(
                         &label,
@@ -1398,42 +1507,23 @@ impl App {
                         self.fonts.small,
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
                     );
-                    chips_end = chip_x + w2;
+                    chips_end = suffix_x + w2;
                 }
             }
 
-            let subject_x = if chips_end > subj_x {
-                (chips_end + self.s(7.0)).min(author_x)
-            } else {
-                subj_x
-            };
-            let subject_w = (author_x - subject_x - self.s(8.0)).max(0);
-
-            // --- сообщение (метка слияния идёт сразу за текстом) ---
-            let merge_label = if merge { Some("слияние веток") } else { None };
-            let label_w = merge_label
-                .map(|l| p.text_width(l, self.fonts.small))
-                .unwrap_or(0);
-            let space = if merge { label_w + self.s(12.0) } else { 0 };
-            let avail = (subject_w - space).max(0);
-            let text_w = (p.text_width(&c.subject, self.fonts.ui) + self.s(2.0)).min(avail);
-            p.text(
-                &c.subject,
-                Rect::new(subject_x, y, text_w, rr.h),
-                TEXT,
-                self.fonts.ui,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            if let Some(label) = merge_label {
-                if text_w > 0 && avail > 0 {
+            if merge {
+                let label = "слияние веток";
+                let label_w = p.text_width(label, self.fonts.small);
+                let after = if chips_end > subject_end + self.s(4.0) {
+                    chips_end
+                } else {
+                    subject_end
+                };
+                let lx = after + self.s(10.0);
+                if sw > 0 && lx + label_w <= author_x - self.s(8.0) {
                     p.text(
                         label,
-                        Rect::new(
-                            subject_x + text_w + self.s(10.0),
-                            y,
-                            label_w + self.s(2.0),
-                            rr.h,
-                        ),
+                        Rect::new(lx, y, label_w + self.s(2.0), rr.h),
                         TEXT_DIM,
                         self.fonts.small,
                         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1782,6 +1872,19 @@ impl App {
         match hit {
             Hover::BtnOpen | Hover::EmptyOpen => self.open_folder_dialog(),
             Hover::BtnRefresh => self.reload(),
+            Hover::BtnMin => unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            },
+            Hover::BtnMax => unsafe {
+                if IsZoomed(self.hwnd) != 0 {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+                }
+            },
+            Hover::BtnClose => unsafe {
+                let _ = PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+            },
             Hover::SplitL => {
                 self.drag = Some(Drag::SplitL);
                 unsafe {
@@ -1989,6 +2092,9 @@ impl App {
             Hover::SplitH => IDC_SIZENS,
             Hover::BtnOpen
             | Hover::BtnRefresh
+            | Hover::BtnMin
+            | Hover::BtnMax
+            | Hover::BtnClose
             | Hover::EmptyOpen
             | Hover::AllRefs
             | Hover::RefRow(_)
@@ -1996,6 +2102,25 @@ impl App {
             | Hover::Row(_) => IDC_HAND,
             _ => IDC_ARROW,
         }
+    }
+
+    /// Можно ли тащить окно за эту точку (WM_NCHITTEST → HTCAPTION).
+    pub fn header_caption(&self, x: i32, y: i32) -> bool {
+        if self.ch <= 0 {
+            return false;
+        }
+        let g = self.geom();
+        if y < 0 || y >= g.header.h {
+            return false;
+        }
+        !matches!(
+            self.hit_test(x, y),
+            Hover::BtnOpen
+                | Hover::BtnRefresh
+                | Hover::BtnMin
+                | Hover::BtnMax
+                | Hover::BtnClose
+        )
     }
 
     pub fn open_folder_dialog(&mut self) {

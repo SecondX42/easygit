@@ -21,6 +21,7 @@ pub const BTN_HOVER: u32 = 0xFF2E3848;
 
 pub const GREEN: u32 = 0xFF69C983;
 pub const RED: u32 = 0xFFE4737F;
+pub const CLOSE_HOVER: u32 = 0xFFC42B1C;
 pub const YELLOW: u32 = 0xFFDFC078;
 
 pub const SCROLL_THUMB: u32 = 0xFF39424F;

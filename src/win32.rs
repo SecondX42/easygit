@@ -192,6 +192,8 @@ pub const WM_CLOSE: UINT = 0x0010;
 pub const WM_ERASEBKGND: UINT = 0x0014;
 pub const WM_SETCURSOR: UINT = 0x0020;
 pub const WM_GETMINMAXINFO: UINT = 0x0024;
+pub const WM_NCCALCSIZE: UINT = 0x0083;
+pub const WM_NCHITTEST: UINT = 0x0084;
 pub const WM_KEYDOWN: UINT = 0x0100;
 pub const WM_KEYUP: UINT = 0x0101;
 pub const WM_CHAR: UINT = 0x0102;
@@ -212,11 +214,34 @@ pub const CS_DBLCLKS: UINT = 0x0008;
 pub const WS_OVERLAPPEDWINDOW: UINT = 0x00CF_0000;
 pub const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 pub const SW_SHOW: i32 = 5;
+pub const SW_MINIMIZE: i32 = 6;
+pub const SW_MAXIMIZE: i32 = 3;
+pub const SW_RESTORE: i32 = 9;
 pub const GWLP_USERDATA: i32 = -21;
 pub const GWL_STYLE: i32 = -16;
 pub const SM_CXSCREEN: i32 = 0;
 pub const SM_CYSCREEN: i32 = 1;
+pub const SM_CXSIZEFRAME: i32 = 32;
+pub const SM_CYSIZEFRAME: i32 = 33;
+pub const SM_CXPADDEDBORDER: i32 = 92;
 pub const TME_LEAVE: DWORD = 2;
+
+// ---- Попадание в неклиентскую область ----
+pub const HTCLIENT: LRESULT = 1;
+pub const HTCAPTION: LRESULT = 2;
+pub const HTLEFT: LRESULT = 10;
+pub const HTRIGHT: LRESULT = 11;
+pub const HTTOP: LRESULT = 12;
+pub const HTTOPLEFT: LRESULT = 13;
+pub const HTTOPRIGHT: LRESULT = 14;
+pub const HTBOTTOM: LRESULT = 15;
+pub const HTBOTTOMLEFT: LRESULT = 16;
+pub const HTBOTTOMRIGHT: LRESULT = 17;
+
+// ---- DWM ----
+pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+pub const DWMWA_BORDER_COLOR: u32 = 34;
+pub const DWMWCP_ROUND: i32 = 2;
 
 // ---- Клавиши ----
 pub const VK_HOME: usize = 0x24;
@@ -271,6 +296,7 @@ extern "system" {
     ) -> HWND;
     pub fn DefWindowProcW(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT;
     pub fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
+    pub fn IsZoomed(hwnd: HWND) -> BOOL;
     pub fn UpdateWindow(hwnd: HWND) -> BOOL;
     pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: UINT, max: UINT) -> BOOL;
     pub fn TranslateMessage(msg: *const MSG) -> BOOL;
@@ -281,6 +307,7 @@ extern "system" {
     pub fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
     pub fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL;
     pub fn GetClientRect(hwnd: HWND, r: *mut RECT) -> BOOL;
+    pub fn GetWindowRect(hwnd: HWND, r: *mut RECT) -> BOOL;
     pub fn InvalidateRect(hwnd: HWND, r: *const RECT, erase: BOOL) -> BOOL;
     pub fn LoadCursorW(inst: HINSTANCE, name: LPCWSTR) -> HCURSOR;
     pub fn SetCursor(cur: HCURSOR) -> HCURSOR;
@@ -289,6 +316,7 @@ extern "system" {
     pub fn MessageBoxW(hwnd: HWND, text: LPCWSTR, caption: LPCWSTR, flags: UINT) -> i32;
     pub fn AdjustWindowRectEx(r: *mut RECT, style: DWORD, menu: BOOL, exstyle: DWORD) -> BOOL;
     pub fn GetSystemMetrics(idx: i32) -> i32;
+    pub fn GetSystemMetricsForDpi(idx: i32, dpi: u32) -> i32;
     pub fn SetWindowPos(
         hwnd: HWND,
         after: HWND,

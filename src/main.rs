@@ -173,6 +173,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRE
                 0
             }
             WM_SETCURSOR => {
+                if lo_word(lp) as LRESULT != HTCLIENT {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
                 if let Some(a) = get_app(hwnd) {
                     let cur = LoadCursorW(HINSTANCE::NULL, ptr_lit(a.cursor_kind()));
                     SetCursor(cur);
@@ -189,6 +192,73 @@ extern "system" fn wndproc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRE
                     (*mmi).ptMinTrackSize.y = 560 * dpi / 96;
                 }
                 0
+            }
+            WM_NCCALCSIZE => {
+                let r = lp as *mut RECT;
+                if !r.is_null() {
+                    let zoomed = IsZoomed(hwnd) != 0;
+                    if wp == 0 {
+                        // Первый расчёт приходит с wParam=FALSE: растягиваем клиент
+                        // на всё окно, иначе остаётся системный заголовок.
+                        let mut wr: RECT = std::mem::zeroed();
+                        if GetWindowRect(hwnd, &mut wr) != 0 {
+                            *r = wr;
+                        }
+                    }
+                    if zoomed {
+                        // В максимизированном окне рамка уходит за экран — возвращаем
+                        // клиент в видимую область.
+                        let dpi = GetDpiForWindow(hwnd).max(96);
+                        let mut frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                        if frame <= 0 {
+                            frame = 8 * dpi as i32 / 96;
+                        }
+                        (*r).left += frame;
+                        (*r).top += frame;
+                        (*r).right -= frame;
+                        (*r).bottom -= frame;
+                    }
+                }
+                0
+            }
+            WM_NCHITTEST => {
+                let mut pt = POINT { x: lo_word(lp), y: hi_word(lp) };
+                ScreenToClient(hwnd, &mut pt);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                let b = (5 * dpi / 96).max(3);
+                let left = pt.x < b;
+                let right = pt.x >= rc.right - b;
+                let top = pt.y < b;
+                let bottom = pt.y >= rc.bottom - b;
+                let code = if top && left {
+                    HTTOPLEFT
+                } else if top && right {
+                    HTTOPRIGHT
+                } else if bottom && left {
+                    HTBOTTOMLEFT
+                } else if bottom && right {
+                    HTBOTTOMRIGHT
+                } else if left {
+                    HTLEFT
+                } else if right {
+                    HTRIGHT
+                } else if top {
+                    HTTOP
+                } else if bottom {
+                    HTBOTTOM
+                } else if let Some(a) = get_app(hwnd) {
+                    if a.header_caption(pt.x, pt.y) {
+                        HTCAPTION
+                    } else {
+                        HTCLIENT
+                    }
+                } else {
+                    HTCLIENT
+                };
+                code
             }
             WM_DPICHANGED => {
                 let dpi = (wp & 0xFFFF) as u32;
@@ -281,10 +351,8 @@ fn main() {
             return;
         }
 
-        let mut rc = RECT { left: 0, top: 0, right: 1360, bottom: 840 };
-        AdjustWindowRectEx(&mut rc, WS_OVERLAPPEDWINDOW, 0, 0);
-        let w = rc.right - rc.left;
-        let h = rc.bottom - rc.top;
+        let w = 1360;
+        let h = 840;
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
         let x = ((sw - w) / 2).max(0);
@@ -312,6 +380,21 @@ fn main() {
         // Тёмный заголовок окна (Windows 10 1809+ / Windows 11).
         let dark: i32 = 1;
         DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
+        // Скругление и тёмная рамка на Windows 11 (на 10 просто игнорируется).
+        let corner: i32 = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const i32 as *const c_void,
+            4,
+        );
+        let border: u32 = cref(theme::LINE);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const c_void,
+            4,
+        );
 
         let icon = make_icon();
         if !icon.is_null() {
