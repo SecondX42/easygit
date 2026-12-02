@@ -49,20 +49,16 @@ enum JobResult {
 enum Hover {
     None,
     Row(usize),
-    RefRow(usize),
     FileRow(usize),
-    AllRefs,
     BtnOpen,
     BtnRefresh,
     BtnMin,
     BtnMax,
     BtnClose,
     BtnDiffClose,
-    SplitL,
-    SplitDetails,
+    SplitH,
     SplitDiff,
     ThumbMain,
-    ThumbRefs,
     ThumbDetails,
     ThumbDiff,
     CopyHash,
@@ -71,11 +67,9 @@ enum Hover {
 
 #[derive(Clone, Copy, Debug)]
 enum Drag {
-    SplitL,
-    SplitDetails,
+    SplitH,
     SplitDiff,
     ThumbMain { grab_y: i32, scroll0: f32, thumb_h: i32 },
-    ThumbRefs { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDetails { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDiff { grab_y: i32, scroll0: f32, thumb_h: i32 },
 }
@@ -83,44 +77,22 @@ enum Drag {
 struct Geom {
     header: Rect,
     footer: Rect,
-    left: Rect,
-    refs: Rect,
     details: Rect,
     center: Rect,
-    split_l: Rect,
-    split_details: Rect,
+    split_h: Rect,
     center_head: Rect,
     list: Rect,
     diff: Rect,
     diff_head: Rect,
     diff_body: Rect,
-    diff_side: bool,
     split_diff: Rect,
     btn_diff_close: Rect,
-    refs_list: Rect,
     btn_open: Rect,
     btn_refresh: Rect,
     btn_min: Rect,
     btn_max: Rect,
     btn_close: Rect,
     empty_open: Rect,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum RefRowKind {
-    All,
-    Section,
-    Ref(RefKind),
-}
-
-#[derive(Clone)]
-struct RefRow {
-    rect: Rect,
-    label: String,
-    kind: RefRowKind,
-    ref_index: Option<usize>,
-    selected: bool,
-    current: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -131,38 +103,33 @@ pub struct App {
     refs: Vec<git::RefInfo>,
     commits: Vec<Commit>,
     lanes: usize,
-    view: Option<String>, // None == все ветки
 
     sel: usize,
     sel_hash: Option<String>,
     detail: Option<git::Detail>,
     detail_cache: HashMap<String, git::Detail>,
-    hash_pos: HashMap<String, usize>,
     loading_log: bool,
     loading_detail: bool,
     gen: u64,
     error: Option<String>,
 
     scroll: f32,
-    refs_scroll: f32,
     detail_scroll: f32,
     detail_h: f32,
     file_rects: Vec<Rect>,
 
-    diff_open: bool,
     diff: Option<git::Diff>,
     diff_error: Option<String>,
     diff_path: Option<String>,
     diff_loading: bool,
     diff_scroll: f32,
-    diff_h: f32,
-    /// 0 — ширина по умолчанию (доля центра), иначе — выбранная пользователем.
+    /// 0 — ширина по умолчанию (доля окна), иначе — выбранная пользователем.
     diff_w: f32,
     diff_heights: Vec<i32>,
     diff_heights_w: i32,
     diff_gen: u64,
-    left_w: f32,
-    details_w: f32,
+    /// 0 — высота истории по умолчанию (доля левой колонки).
+    list_h: f32,
 
     dpi: u32,
     scale: f32,
@@ -198,34 +165,28 @@ impl App {
             refs: Vec::new(),
             commits: Vec::new(),
             lanes: 0,
-            view: None,
             sel: 0,
             sel_hash: None,
             detail: None,
             detail_cache: HashMap::new(),
-            hash_pos: HashMap::new(),
             loading_log: false,
             loading_detail: false,
             gen: 0,
             error: None,
             scroll: 0.0,
-            refs_scroll: 0.0,
             detail_scroll: 0.0,
             detail_h: 0.0,
             file_rects: Vec::new(),
-            diff_open: false,
             diff: None,
             diff_error: None,
             diff_path: None,
             diff_loading: false,
             diff_scroll: 0.0,
-            diff_h: DIFF_DEFAULT,
             diff_w: 0.0,
             diff_heights: Vec::new(),
             diff_heights_w: 0,
             diff_gen: 0,
-            left_w: LEFT_W,
-            details_w: DETAILS_W,
+            list_h: 0.0,
             dpi,
             scale: dpi as f32 / 96.0,
             cw: 0,
@@ -339,9 +300,8 @@ impl App {
         self.detail = None;
         self.sel_hash = None;
         self.detail_cache.clear();
-        self.close_diff();
+        self.clear_diff();
         self.scroll = 0.0;
-        self.refs_scroll = 0.0;
         self.spawn_job(move || match git::open(&root) {
             Ok(repo) => {
                 let refs = git::refs(&repo.root).unwrap_or_default();
@@ -363,15 +323,14 @@ impl App {
     pub fn reload(&mut self) {
         let Some(repo) = &self.repo else { return };
         let root = repo.root.clone();
-        let spec = self.view.clone();
         self.gen += 1;
         let gen = self.gen;
         self.loading_log = true;
         let keep = self.sel_hash.clone();
-        self.close_diff();
+        self.clear_diff();
         self.spawn_job(move || {
             let refs = git::refs(&root).unwrap_or_default();
-            match git::log(&root, spec.as_deref(), &refs, LIMIT) {
+            match git::log(&root, None, &refs, LIMIT) {
                 Ok(mut commits) => {
                     let lanes = graph::layout(&mut commits);
                     let repo = git::Repo {
@@ -415,19 +374,16 @@ impl App {
         });
     }
 
-    /// Открыть diff файла выбранного коммита в нижней панели центра.
+    /// Открыть diff файла выбранного коммита. Панель diff видна всегда.
     fn open_diff(&mut self, path: String, old_path: Option<String>) {
         let Some(hash) = self.sel_hash.clone() else { return };
-        if self.diff_open
-            && self.diff_path.as_deref() == Some(path.as_str())
+        if self.diff_path.as_deref() == Some(path.as_str())
             && (self.diff.is_some() || self.diff_loading)
         {
-            self.diff_open = true;
             return;
         }
         let Some(repo) = &self.repo else { return };
         let root = repo.root.clone();
-        self.diff_open = true;
         self.diff_path = Some(path.clone());
         self.diff = None;
         self.diff_error = None;
@@ -441,14 +397,18 @@ impl App {
             let res = git::diff(&root, &hash, &path, old_path.as_deref());
             JobResult::Diff { gen, hash, path, res }
         });
-        self.clamp_scroll();
     }
 
-    fn close_diff(&mut self) {
-        if !self.diff_open && self.diff.is_none() && self.diff_path.is_none() {
+    /// Очистить содержимое diff. Сама панель остаётся на месте — интерфейс не
+    /// прыгает, когда файл ещё не выбран.
+    fn clear_diff(&mut self) {
+        if self.diff.is_none()
+            && self.diff_path.is_none()
+            && self.diff_error.is_none()
+            && !self.diff_loading
+        {
             return;
         }
-        self.diff_open = false;
         self.diff = None;
         self.diff_error = None;
         self.diff_path = None;
@@ -457,6 +417,7 @@ impl App {
         self.diff_heights.clear();
         self.diff_heights_w = 0;
         self.diff_gen += 1;
+        self.invalidate();
     }
 
     pub fn on_job(&mut self) {
@@ -483,12 +444,6 @@ impl App {
                             self.repo = Some(repo);
                             self.refs = ok.refs;
                             self.commits = ok.commits;
-                            self.hash_pos = self
-                                .commits
-                                .iter()
-                                .enumerate()
-                                .map(|(i, c)| (c.hash.clone(), i))
-                                .collect();
                             self.lanes = ok.lanes;
 
                             // сохраняем выбор, если коммит остался в списке
@@ -517,7 +472,6 @@ impl App {
                         Err(e) => {
                             self.error = Some(e);
                             self.commits.clear();
-                            self.hash_pos.clear();
                             self.refs.clear();
                             self.repo = None;
                             self.opened_at = None;
@@ -573,36 +527,6 @@ impl App {
         }
     }
 
-    fn select_view(&mut self, view: Option<String>) {
-        if self.view == view && !self.commits.is_empty() {
-            return;
-        }
-        self.view = view.clone();
-        let Some(repo) = &self.repo else { return };
-        let root = repo.root.clone();
-        self.gen += 1;
-        let gen = self.gen;
-        self.loading_log = true;
-        self.scroll = 0.0;
-        self.sel_hash = None;
-        self.detail = None;
-        self.close_diff();
-        let refs_now = self.refs.clone();
-        self.spawn_job(move || match git::log(&root, view.as_deref(), &refs_now, LIMIT) {
-            Ok(mut commits) => {
-                let lanes = graph::layout(&mut commits);
-                let repo = git::Repo {
-                    root: root.clone(),
-                    name: root.trim_end_matches('\\').rsplit('\\').next().unwrap_or("").to_string(),
-                    branch: String::new(),
-                };
-                JobResult::Log { gen, res: Ok(LogOk { repo, refs: refs_now, commits, lanes }) }
-            }
-            Err(e) => JobResult::Log { gen, res: Err(e) },
-        });
-        self.invalidate();
-    }
-
     // ---- прокрутка --------------------------------------------------------
 
     fn row_h(&self) -> f32 {
@@ -637,7 +561,7 @@ impl App {
             return;
         }
         if i != self.sel {
-            self.close_diff();
+            self.clear_diff();
         }
         self.sel = i;
         self.file_rects.clear();
@@ -660,10 +584,18 @@ impl App {
         let top = hh;
         let body_h = (self.ch - hh - fh).max(0);
 
-        let lw = self.s(self.left_w).clamp(self.s(LEFT_MIN), self.s(LEFT_MAX));
-        let left = Rect::new(0, top, lw, body_h);
-        let refs = left;
-        let center = Rect::new(lw, top, (self.cw - lw).max(0), body_h);
+        let diff_min = self.s(DIFF_MIN_W);
+        let left_min = self.s(LEFT_MIN_W);
+        let max = (self.cw - left_min).max(diff_min);
+        let want = if self.diff_w > 0.0 {
+            self.s(self.diff_w)
+        } else {
+            (self.cw as f32 * DIFF_W_RATIO).round() as i32
+        };
+        let diff_w = want
+            .clamp(diff_min.min(max), max.max(diff_min))
+            .min(self.cw);
+        let center = Rect::new(0, top, (self.cw - diff_w).max(0), body_h);
 
         let btn_h = self.s(28.0);
         let btn_open_w = self.s(128.0);
@@ -683,90 +615,37 @@ impl App {
         let btn_close = Rect::new(ctrl_x + ctrl_w * 2, 0, ctrl_w, hh);
 
         let head_h = self.s(30.0);
-        let details_min = self.s(DETAILS_MIN_W);
-        let list_min = self.s(LIST_MIN_W);
-        let diff_min = self.s(DIFF_MIN_W);
-
-        // Справа от истории всегда идут детали коммита с файлами, а diff —
-        // правее них. На узком окне diff уходит вниз, детали остаются справа.
-        let side = self.diff_open && center.w >= self.s(DIFF_SIDE_MIN);
-        let bottom = self.diff_open
-            && !side
-            && (center.h - head_h) > self.s(DIFF_MIN + 60.0);
-
-        let reserve = if side { list_min + diff_min } else { list_min };
-        let max_details = (center.w - reserve).max(details_min);
-        let details_w = self
-            .s(self.details_w)
-            .clamp(details_min, max_details)
-            .min(center.w);
-
-        let mut diff_w = 0;
-        if side {
-            let avail = (center.w - details_w).max(0);
-            let max_diff = (avail - list_min).max(diff_min);
-            let want = if self.diff_w > 0.0 {
-                self.s(self.diff_w)
-            } else {
-                ((avail as f32 * DIFF_W_RATIO).round() as i32)
-                    .clamp(diff_min, self.s(DIFF_MAX_W))
-            };
-            diff_w = want
-                .clamp(diff_min.min(max_diff), max_diff.max(diff_min))
-                .min(avail);
-        }
-
-        let mut diff_h = 0;
-        if bottom {
-            let avail = (center.h - head_h).max(0);
-            let max_diff = (avail - self.s(120.0)).max(0);
-            diff_h = self
-                .s(self.diff_h)
-                .clamp(self.s(DIFF_MIN).min(max_diff), max_diff.max(self.s(DIFF_MIN)))
-                .min(avail);
-        }
-
-        let details_right = if side {
-            center.right() - diff_w
+        let list_min_h = self.s(LIST_MIN_H);
+        let details_min_h = self.s(DETAILS_MIN_H);
+        let avail_h = (body_h - head_h).max(0);
+        let max_list_h = (avail_h - details_min_h).max(0);
+        let want_list_h = if self.list_h > 0.0 {
+            self.s(self.list_h)
         } else {
-            center.right()
+            (avail_h as f32 * HISTORY_RATIO).round() as i32
         };
-        let details = if bottom {
-            Rect::new(
-                details_right - details_w,
-                center.y,
-                details_w,
-                (center.h - diff_h).max(0),
-            )
-        } else {
-            Rect::new(details_right - details_w, center.y, details_w, center.h)
-        };
-        let list_w = (details.x - center.x).max(0);
-        let list_h = (center.h - head_h - diff_h).max(0);
-        let center_head = Rect::new(center.x, center.y, list_w, head_h);
-        let list = Rect::new(center.x, center.y + head_h, list_w, list_h);
+        let list_h = want_list_h
+            .clamp(list_min_h.min(max_list_h), max_list_h.max(list_min_h))
+            .min(avail_h);
 
-        let diff = if side {
-            Rect::new(center.right() - diff_w, center.y, diff_w, center.h)
-        } else if bottom {
-            Rect::new(center.x, center.y + center.h - diff_h, center.w, diff_h)
-        } else {
-            Rect::new(0, 0, 0, 0)
-        };
-        let split_details = Rect::new(
-            details.x - self.s(3.0),
-            details.y,
-            self.s(6.0),
-            details.h,
+        let center_head = Rect::new(center.x, center.y, center.w, head_h);
+        let list = Rect::new(center.x, center.y + head_h, center.w, list_h);
+        let details = Rect::new(
+            center.x,
+            list.bottom(),
+            center.w,
+            (center.h - head_h - list_h).max(0),
         );
-        let split_diff = if side {
-            Rect::new(diff.x - self.s(3.0), diff.y, self.s(6.0), diff.h)
-        } else if bottom {
-            Rect::new(center.x, diff.y - self.s(2.0), center.w, self.s(4.0))
-        } else {
-            Rect::new(0, 0, 0, 0)
-        };
-        let diff_head_h = if diff.h > 0 { self.s(28.0).min(diff.h) } else { 0 };
+        let split_h = Rect::new(
+            center.x,
+            details.y - self.s(2.0),
+            center.w,
+            self.s(4.0),
+        );
+
+        let diff = Rect::new(center.right(), top, diff_w, body_h);
+        let split_diff = Rect::new(diff.x - self.s(3.0), diff.y, self.s(6.0), diff.h);
+        let diff_head_h = self.s(28.0).min(diff.h);
         let diff_head = Rect::new(diff.x, diff.y, diff.w, diff_head_h);
         let diff_body = Rect::new(
             diff.x,
@@ -791,26 +670,16 @@ impl App {
         Geom {
             header: Rect::new(0, 0, self.cw, hh),
             footer: Rect::new(0, self.ch - fh, self.cw, fh),
-            left,
-            refs,
             details,
             center,
-            split_l: Rect::new(left.right() - self.s(3.0), left.y, self.s(6.0), left.h),
-            split_details,
+            split_h,
             center_head,
             list,
             diff,
             diff_head,
             diff_body,
-            diff_side: side,
             split_diff,
             btn_diff_close,
-            refs_list: Rect::new(
-                left.x,
-                refs.y + self.s(36.0),
-                left.w,
-                (refs.h - self.s(36.0)).max(0),
-            ),
             btn_open,
             btn_refresh,
             btn_min,
@@ -824,7 +693,8 @@ impl App {
         self.diff_heights.iter().map(|&h| h as f32).sum::<f32>() + self.s(8.0) as f32
     }
 
-    fn scrollbar(&self, area: Rect, content: f32, scroll: f32) -> Option<(Rect, Rect)> {        if content <= area.h as f32 || area.h <= 0 {
+    fn scrollbar(&self, area: Rect, content: f32, scroll: f32) -> Option<(Rect, Rect)> {
+        if content <= area.h as f32 || area.h <= 0 {
             return None;
         }
         let track = Rect::new(area.right() - self.s(10.0), area.y + self.s(4.0), self.s(6.0), area.h - self.s(8.0));
@@ -834,107 +704,6 @@ impl App {
         let pos = (scroll / maxs).clamp(0.0, 1.0);
         let ty = track.y as f32 + (track.h as f32 - th) * pos;
         Some((track, Rect::new(track.x, ty as i32, track.w, th as i32)))
-    }
-
-    fn ref_lane_color(&self, idx: Option<usize>) -> Option<u32> {
-        let r = self.refs.get(idx?)?;
-        let pos = *self.hash_pos.get(&r.target)?;
-        let c = self.commits.get(pos)?;
-        Some(lane_color(c.lane))
-    }
-
-    fn ref_rows(&self) -> Vec<RefRow> {
-        let g = self.geom();
-        let area = g.refs_list;
-        let row_h = self.s(26.0);
-        let sec_h = self.s(24.0);
-        let mut y = area.y - self.refs_scroll as i32;
-        let mut rows = Vec::new();
-
-        // «Все ветки»
-        rows.push(RefRow {
-            rect: Rect::new(area.x + self.s(8.0), y, area.w - self.s(16.0), row_h),
-            label: "Все ветки".into(),
-            kind: RefRowKind::All,
-            ref_index: None,
-            selected: self.view.is_none(),
-            current: false,
-        });
-        y += row_h + self.s(4.0);
-
-        let heads: Vec<usize> = self
-            .refs
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.kind == RefKind::Head)
-            .map(|(i, _)| i)
-            .collect();
-        let remotes: Vec<usize> = self
-            .refs
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.kind == RefKind::Remote)
-            .map(|(i, _)| i)
-            .collect();
-        let tags: Vec<usize> = self
-            .refs
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.kind == RefKind::Tag)
-            .map(|(i, _)| i)
-            .collect();
-
-        let push_group = |title: &str, idx: &[usize], rows: &mut Vec<RefRow>, y: &mut i32| {
-            if idx.is_empty() {
-                return;
-            }
-            rows.push(RefRow {
-                rect: Rect::new(area.x + self.s(16.0), *y, area.w - self.s(24.0), sec_h),
-                label: title.to_string(),
-                kind: RefRowKind::Section,
-                ref_index: None,
-                selected: false,
-                current: false,
-            });
-            *y += sec_h;
-            for &i in idx {
-                let r = &self.refs[i];
-                let selected = self.view.as_deref() == Some(r.full.as_str());
-                rows.push(RefRow {
-                    rect: Rect::new(area.x + self.s(8.0), *y, area.w - self.s(16.0), row_h),
-                    label: r.display.clone(),
-                    kind: RefRowKind::Ref(r.kind),
-                    ref_index: Some(i),
-                    selected,
-                    current: r.current,
-                });
-                *y += row_h;
-            }
-            *y += self.s(4.0);
-        };
-
-        if !heads.is_empty() {
-            push_group("ЛОКАЛЬНЫЕ", &heads, &mut rows, &mut y);
-        }
-        if !remotes.is_empty() {
-            push_group("УДАЛЁННЫЕ", &remotes, &mut rows, &mut y);
-        }
-        if !tags.is_empty() {
-            push_group("ТЕГИ", &tags, &mut rows, &mut y);
-        }
-        rows
-    }
-
-    fn max_refs_scroll(&self) -> f32 {
-        let g = self.geom();
-        let rows = self.ref_rows();
-        let bottom = rows
-            .iter()
-            .map(|r| r.rect.bottom())
-            .max()
-            .unwrap_or(g.refs_list.y)
-            + self.refs_scroll as i32;
-        (bottom - g.refs_list.y - g.refs_list.h).max(0) as f32
     }
 
     fn hit_test(&self, x: i32, y: i32) -> Hover {
@@ -963,40 +732,13 @@ impl App {
         if g.btn_refresh.contains(x, y) {
             return Hover::BtnRefresh;
         }
-        if g.split_l.contains(x, y) {
-            return Hover::SplitL;
-        }
-        if g.split_details.contains(x, y) {
-            return Hover::SplitDetails;
+        if g.split_h.contains(x, y) {
+            return Hover::SplitH;
         }
         if g.diff.h > 0 && g.split_diff.contains(x, y) {
             return Hover::SplitDiff;
         }
-        // колонка слева: ветки
-        if g.refs.contains(x, y) {
-            let rows = self.ref_rows();
-            let top = g.refs_list.y;
-            if y >= top {
-                for r in rows {
-                    if r.rect.contains(x, y) {
-                        return match r.kind {
-                            RefRowKind::All => Hover::AllRefs,
-                            RefRowKind::Section => Hover::None,
-                            RefRowKind::Ref(_) => Hover::RefRow(r.ref_index.unwrap_or(0)),
-                        };
-                    }
-                }
-            }
-            let content = self.refs_content_height();
-            if let Some((_, thumb)) = self.scrollbar(g.refs_list, content, self.refs_scroll) {
-                let zone = Rect::new(g.refs_list.right() - self.s(14.0), thumb.y, self.s(14.0), thumb.h);
-                if zone.contains(x, y) {
-                    return Hover::ThumbRefs;
-                }
-            }
-            return Hover::None;
-        }
-        // колонка слева: снизу детали коммита
+        // детали коммита и файлы (под историей)
         if g.details.contains(x, y) {
             if self.detail.is_some() && self.copy_rect(&g).contains(x, y) {
                 return Hover::CopyHash;
@@ -1017,7 +759,7 @@ impl App {
         }
         // панель diff
         if g.diff.h > 0 {
-            if g.btn_diff_close.contains(x, y) {
+            if self.diff_path.is_some() && g.btn_diff_close.contains(x, y) {
                 return Hover::BtnDiffClose;
             }
             if g.diff.contains(x, y) {
@@ -1053,13 +795,6 @@ impl App {
             return Hover::None;
         }
         Hover::None
-    }
-
-    fn refs_content_height(&self) -> f32 {
-        let rows = self.ref_rows();
-        rows.last()
-            .map(|r| (r.rect.bottom() + self.refs_scroll as i32 - self.geom().refs_list.y) as f32)
-            .unwrap_or(0.0)
     }
 
     fn copy_rect(&self, g: &Geom) -> Rect {
@@ -1146,7 +881,6 @@ impl App {
             return;
         }
 
-        self.draw_refs(p, &g);
         self.draw_center(p, &g);
         self.draw_details(p, &g);
         self.draw_diff(p, &g);
@@ -1318,21 +1052,17 @@ impl App {
     }
 
     fn draw_splitters(&self, p: &mut Painter, g: &Geom) {
-        let hot_l = self.hover == Hover::SplitL || matches!(self.drag, Some(Drag::SplitL));
-        let hot_dt = self.hover == Hover::SplitDetails || matches!(self.drag, Some(Drag::SplitDetails));
-        p.fill(Rect::new(g.left.right() - 1, g.left.y, 1, g.left.h), if hot_l { ACCENT } else { LINE });
+        let hot_h = self.hover == Hover::SplitH || matches!(self.drag, Some(Drag::SplitH));
         p.fill(
-            Rect::new(g.details.x, g.details.y, 1, g.details.h),
-            if hot_dt { ACCENT } else { LINE },
+            Rect::new(g.center.x, g.details.y, g.center.w, 1),
+            if hot_h { ACCENT } else { LINE },
         );
         if g.diff.h > 0 {
             let hot_d = self.hover == Hover::SplitDiff || matches!(self.drag, Some(Drag::SplitDiff));
-            let line = if hot_d { ACCENT } else { LINE };
-            if g.diff_side {
-                p.fill(Rect::new(g.diff.x, g.diff.y, 1, g.diff.h), line);
-            } else {
-                p.fill(Rect::new(g.diff.x, g.diff.y, g.diff.w, 1), line);
-            }
+            p.fill(
+                Rect::new(g.diff.x, g.diff.y, 1, g.diff.h),
+                if hot_d { ACCENT } else { LINE },
+            );
         }
     }
 
@@ -1363,8 +1093,8 @@ impl App {
             "загрузка…".to_string()
         } else if self.repo.is_none() {
             "перетащите папку в окно".to_string()
-        } else if self.diff_open && g.diff.h > 0 {
-            "Esc — закрыть diff  ·  F5 — обновить".to_string()
+        } else if self.diff_path.is_some() {
+            "Esc — очистить diff  ·  F5 — обновить".to_string()
         } else {
             match self.opened_at {
                 Some(t) => format!("обновлено в {}  ·  F5 — обновить", util::clock(t)),
@@ -1433,98 +1163,6 @@ impl App {
                 self.fonts.small,
                 DT_CENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-        }
-    }
-
-    fn draw_refs(&self, p: &mut Painter, g: &Geom) {
-        p.fill(g.left, PANEL);
-        p.text(
-            "ВЕТКИ",
-            Rect::new(g.left.x + self.s(16.0), g.refs.y + self.s(6.0), g.left.w, self.s(26.0)),
-            TEXT_FAINT,
-            self.fonts.small,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-
-        let saved = p.clip(g.refs_list);
-        let rows = self.ref_rows();
-        for row in &rows {
-            if row.rect.bottom() < g.refs_list.y || row.rect.y > g.refs_list.bottom() {
-                continue;
-            }
-            match row.kind {
-                RefRowKind::Section => {
-                    p.text(
-                        &row.label,
-                        row.rect,
-                        TEXT_FAINT,
-                        self.fonts.small,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                    );
-                }
-                RefRowKind::All | RefRowKind::Ref(_) => {
-                    let hot = match (row.kind, self.hover) {
-                        (RefRowKind::All, Hover::AllRefs) => true,
-                        (RefRowKind::Ref(_), Hover::RefRow(i)) => Some(i) == row.ref_index,
-                        _ => false,
-                    };
-                    if row.selected {
-                        p.round(row.rect.inset(self.s(2.0)), self.s(5.0) as f32, SEL);
-                    } else if hot {
-                        p.round(row.rect.inset(self.s(2.0)), self.s(5.0) as f32, HOVER);
-                    }
-                    let lane = self.ref_lane_color(row.ref_index);
-                    let color = match row.kind {
-                        RefRowKind::All => TEXT_DIM,
-                        RefRowKind::Ref(k) => match k {
-                            RefKind::Head | RefKind::Remote => lane.unwrap_or(TEXT_DIM),
-                            RefKind::Tag => YELLOW,
-                        },
-                        _ => TEXT_DIM,
-                    };
-                    let color = if row.selected && matches!(row.kind, RefRowKind::All) {
-                        TEXT
-                    } else {
-                        color
-                    };
-                    // точка
-                    let dcx = (row.rect.x + self.s(9.0)) as f32;
-                    let dcy = (row.rect.y + row.rect.h / 2) as f32;
-                    let dot = self.s(3.2) as f32;
-                    match row.kind {
-                        RefRowKind::All => {
-                            p.circle(dcx, dcy, dot * 0.8, TEXT_FAINT);
-                        }
-                        RefRowKind::Ref(k) => {
-                            let c = match k {
-                                RefKind::Head | RefKind::Remote => lane.unwrap_or(TEXT_FAINT),
-                                RefKind::Tag => YELLOW,
-                            };
-                            if row.current {
-                                p.circle(dcx, dcy, dot + 1.4, mix(c, PANEL, 0.65));
-                            }
-                            p.circle(dcx, dcy, dot, c);
-                        }
-                        _ => {}
-                    }
-                    p.text(
-                        &row.label,
-                        Rect::new(row.rect.x + self.s(20.0), row.rect.y, row.rect.w - self.s(24.0), row.rect.h),
-                        color,
-                        if row.current || row.selected { self.fonts.bold } else { self.fonts.ui },
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-                    );
-                }
-            }
-        }
-        p.unclip(saved);
-
-        // скроллбар левой панели
-        let content = self.refs_content_height();
-        if let Some((track, thumb)) = self.scrollbar(g.refs_list, content, self.refs_scroll) {
-            p.round(track, self.s(3.0) as f32, mix(SCROLL_THUMB, PANEL, 0.55));
-            let hot = self.hover == Hover::ThumbRefs;
-            p.round(thumb, self.s(3.0) as f32, if hot { SCROLL_THUMB_HOVER } else { SCROLL_THUMB });
         }
     }
 
@@ -2055,8 +1693,7 @@ impl App {
                 for (fi, f) in files.iter().enumerate() {
                     let rr = Rect::new(x, y, content_w, row_h);
                     self.file_rects.push(rr);
-                    let selected = self.diff_open
-                        && self.diff_path.as_deref() == Some(f.path.as_str());
+                    let selected = self.diff_path.as_deref() == Some(f.path.as_str());
                     if selected {
                         p.round(rr, self.s(4.0) as f32, tint(ACCENT, PANEL, 0.16));
                     } else if self.hover == Hover::FileRow(fi) {
@@ -2168,11 +1805,7 @@ impl App {
         let pane = g.diff;
         p.fill(pane, PANEL_2);
         p.fill(g.diff_head, PANEL);
-        if g.diff_side {
-            p.fill(Rect::new(pane.x, pane.y, 1, pane.h), LINE);
-        } else {
-            p.fill(Rect::new(pane.x, pane.y, pane.w, 1), LINE);
-        }
+        p.fill(Rect::new(pane.x, pane.y, 1, pane.h), LINE);
 
         let pad = self.s(PAD);
         let hh = g.diff_head.h;
@@ -2198,17 +1831,20 @@ impl App {
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        let close_hot = self.hover == Hover::BtnDiffClose;
-        if close_hot {
-            p.round(g.btn_diff_close, self.s(4.0) as f32, BTN_HOVER);
+        let has_file = self.diff_path.is_some();
+        if has_file {
+            let close_hot = self.hover == Hover::BtnDiffClose;
+            if close_hot {
+                p.round(g.btn_diff_close, self.s(4.0) as f32, BTN_HOVER);
+            }
+            let cx = g.btn_diff_close.x + g.btn_diff_close.w / 2;
+            let cy = g.btn_diff_close.y + g.btn_diff_close.h / 2;
+            let d = self.s(4.0);
+            let cc = if close_hot { TEXT } else { TEXT_DIM };
+            let lw2 = 1.2;
+            p.line((cx - d) as f32, (cy - d) as f32, (cx + d) as f32, (cy + d) as f32, lw2, cc);
+            p.line((cx + d) as f32, (cy - d) as f32, (cx - d) as f32, (cy + d) as f32, lw2, cc);
         }
-        let cx = g.btn_diff_close.x + g.btn_diff_close.w / 2;
-        let cy = g.btn_diff_close.y + g.btn_diff_close.h / 2;
-        let d = self.s(4.0);
-        let cc = if close_hot { TEXT } else { TEXT_DIM };
-        let lw2 = 1.2;
-        p.line((cx - d) as f32, (cy - d) as f32, (cx + d) as f32, (cy + d) as f32, lw2, cc);
-        p.line((cx + d) as f32, (cy - d) as f32, (cx - d) as f32, (cy + d) as f32, lw2, cc);
 
         if let Some(d) = &self.diff {
             let rem = format!("−{}", d.removed);
@@ -2234,6 +1870,28 @@ impl App {
 
         let body = g.diff_body;
         if body.h <= 0 {
+            return;
+        }
+        if self.diff_path.is_none() {
+            p.text(
+                "Файл не выбран",
+                Rect::new(body.x, body.y + body.h / 2 - self.s(30.0), body.w, self.s(24.0)),
+                TEXT_FAINT,
+                self.fonts.ui,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            p.text(
+                "Выберите файл в блоке «Изменения» под историей",
+                Rect::new(
+                    body.x,
+                    body.y + body.h / 2 - self.s(4.0),
+                    body.w,
+                    self.s(20.0),
+                ),
+                TEXT_FAINT,
+                self.fonts.small,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
             return;
         }
         if self.diff_loading {
@@ -2424,27 +2082,14 @@ impl App {
             Hover::BtnClose => unsafe {
                 let _ = PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             },
-            Hover::SplitL => {
-                self.drag = Some(Drag::SplitL);
+            Hover::SplitH => {
+                self.drag = Some(Drag::SplitH);
                 unsafe {
                     SetCapture(self.hwnd);
-                }
-            }
-            Hover::SplitDetails => {
-                self.drag = Some(Drag::SplitDetails);
-                unsafe {
-                    SetCapture(self.hwnd);
-                }
-            }
-            Hover::AllRefs => self.select_view(None),
-            Hover::RefRow(i) => {
-                if let Some(r) = self.refs.get(i) {
-                    let full = r.full.clone();
-                    self.select_view(Some(full));
                 }
             }
             Hover::Row(i) => self.select(i),
-            Hover::BtnDiffClose => self.close_diff(),
+            Hover::BtnDiffClose => self.clear_diff(),
             Hover::FileRow(i) => {
                 if let Some(f) = self.detail.as_ref().and_then(|d| d.files.get(i)) {
                     let path = f.path.clone();
@@ -2477,19 +2122,6 @@ impl App {
                     self.drag = Some(Drag::ThumbMain {
                         grab_y: y,
                         scroll0: self.scroll,
-                        thumb_h: thumb.h,
-                    });
-                    unsafe {
-                        SetCapture(self.hwnd);
-                    }
-                }
-            }
-            Hover::ThumbRefs => {
-                let content = self.refs_content_height();
-                if let Some((_, thumb)) = self.scrollbar(g.refs_list, content, self.refs_scroll) {
-                    self.drag = Some(Drag::ThumbRefs {
-                        grab_y: y,
-                        scroll0: self.refs_scroll,
                         thumb_h: thumb.h,
                     });
                     unsafe {
@@ -2530,39 +2162,21 @@ impl App {
         if let Some(d) = self.drag {
             let g = self.geom();
             match d {
-                Drag::SplitL => {
-                    let max = ((self.cw as f32 / self.scale)
-                        - (DETAILS_MIN_W + LIST_MIN_W))
-                        .max(LEFT_MIN);
-                    self.left_w = (x as f32 / self.scale).clamp(LEFT_MIN, LEFT_MAX.min(max));
-                }
-                Drag::SplitDetails => {
-                    let logical = (g.details.right() - x) as f32 / self.scale;
-                    let max = ((g.details.right() - g.list.x - self.s(LIST_MIN_W)) as f32
-                        / self.scale)
-                        .max(DETAILS_MIN_W);
-                    self.details_w = logical.clamp(DETAILS_MIN_W, max.min(DETAILS_MAX_W));
+                Drag::SplitH => {
+                    let logical =
+                        (y - self.s(HEADER_H) - self.s(30.0)) as f32 / self.scale;
+                    let body = (self.ch as f32
+                        - self.s(HEADER_H) as f32
+                        - self.s(FOOTER_H) as f32)
+                        / self.scale;
+                    let max = (body - 30.0 - DETAILS_MIN_H).max(LIST_MIN_H);
+                    self.list_h = logical.clamp(LIST_MIN_H, max);
+                    self.clamp_scroll();
                 }
                 Drag::SplitDiff => {
-                    if g.diff_side {
-                        let logical = (self.cw - x) as f32 / self.scale;
-                        let left = self
-                            .s(self.left_w)
-                            .clamp(self.s(LEFT_MIN), self.s(LEFT_MAX));
-                        let avail = (self.cw - left - g.details.w) as f32;
-                        let max = (avail / self.scale - LIST_MIN_W).max(DIFF_MIN_W);
-                        self.diff_w = logical.clamp(DIFF_MIN_W, max);
-                    } else {
-                        let bottom = (self.ch - self.s(FOOTER_H)) as f32;
-                        let logical = (bottom - y as f32) / self.scale;
-                        let body = (self.ch as f32
-                            - self.s(HEADER_H) as f32
-                            - self.s(FOOTER_H) as f32)
-                            / self.scale;
-                        let max = (body - 30.0 - 120.0).max(DIFF_MIN);
-                        self.diff_h = logical.clamp(DIFF_MIN, max);
-                    }
-                    self.clamp_scroll();
+                    let logical = (self.cw - x) as f32 / self.scale;
+                    let max = (self.cw as f32 / self.scale - LEFT_MIN_W).max(DIFF_MIN_W);
+                    self.diff_w = logical.clamp(DIFF_MIN_W, max);
                 }
                 Drag::ThumbMain { grab_y, scroll0, thumb_h } => {
                     let content = self.commits.len() as f32 * self.row_h();
@@ -2571,15 +2185,6 @@ impl App {
                         let maxs = (content - g.list.h as f32).max(0.0);
                         let dy = (y - grab_y) as f32;
                         self.scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
-                    }
-                }
-                Drag::ThumbRefs { grab_y, scroll0, thumb_h } => {
-                    let content = self.refs_content_height();
-                    if let Some((track, _)) = self.scrollbar(g.refs_list, content, self.refs_scroll) {
-                        let range = (track.h - thumb_h).max(1) as f32;
-                        let maxs = (content - g.refs_list.h as f32).max(0.0);
-                        let dy = (y - grab_y) as f32;
-                        self.refs_scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
                     }
                 }
                 Drag::ThumbDetails { grab_y, scroll0, thumb_h } => {
@@ -2635,10 +2240,7 @@ impl App {
     pub fn on_wheel(&mut self, x: i32, y: i32, delta: i32) {
         let g = self.geom();
         let step = self.row_h() * 3.0 * (delta as f32 / 120.0);
-        if g.refs.contains(x, y) {
-            let max = self.max_refs_scroll();
-            self.refs_scroll = (self.refs_scroll - step).clamp(0.0, max);
-        } else if g.details.contains(x, y) {
+        if g.details.contains(x, y) {
             let view = self.details_view(&g);
             let max = (self.detail_h - view.h as f32).max(0.0);
             self.detail_scroll = (self.detail_scroll - step).clamp(0.0, max);
@@ -2656,7 +2258,7 @@ impl App {
         let n = self.commits.len();
         match vk {
             VK_F5 => self.reload(),
-            VK_ESCAPE => self.close_diff(),
+            VK_ESCAPE => self.clear_diff(),
             VK_DOWN => {
                 if n > 0 {
                     self.select((self.sel + 1).min(n - 1));
@@ -2689,14 +2291,8 @@ impl App {
 
     pub fn cursor_kind(&self) -> usize {
         match self.hover {
-            Hover::SplitL | Hover::SplitDetails => IDC_SIZEWE,
-            Hover::SplitDiff => {
-                if self.geom().diff_side {
-                    IDC_SIZEWE
-                } else {
-                    IDC_SIZENS
-                }
-            }
+            Hover::SplitH => IDC_SIZENS,
+            Hover::SplitDiff => IDC_SIZEWE,
             Hover::BtnOpen
             | Hover::BtnRefresh
             | Hover::BtnMin
@@ -2704,8 +2300,6 @@ impl App {
             | Hover::BtnClose
             | Hover::BtnDiffClose
             | Hover::EmptyOpen
-            | Hover::AllRefs
-            | Hover::RefRow(_)
             | Hover::FileRow(_)
             | Hover::CopyHash
             | Hover::Row(_) => IDC_HAND,

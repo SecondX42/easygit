@@ -21,9 +21,7 @@ pub enum RefKind {
 
 #[derive(Clone)]
 pub struct RefInfo {
-    pub full: String,
     pub display: String,
-    pub target: String,
     pub kind: RefKind,
     pub current: bool,
 }
@@ -223,7 +221,7 @@ pub fn refs(root: &str) -> Result<Vec<RefInfo>, String> {
         let mut it = rec.split('\u{1f}');
         let full = it.next().unwrap_or("").trim().to_string();
         let head = it.next().unwrap_or("").trim() == "*";
-        let target = it.next().unwrap_or("").trim().to_string();
+        let _ = it.next(); // objectname больше не нужен
         let (kind, display) = if let Some(n) = full.strip_prefix("refs/heads/") {
             (RefKind::Head, n.to_string())
         } else if let Some(n) = full.strip_prefix("refs/remotes/") {
@@ -236,7 +234,7 @@ pub fn refs(root: &str) -> Result<Vec<RefInfo>, String> {
         } else {
             continue;
         };
-        list.push(RefInfo { full, display, target, kind, current: head });
+        list.push(RefInfo { display, kind, current: head });
     }
     list.sort_by(|a, b| {
         let rank = |k: RefKind| match k {
