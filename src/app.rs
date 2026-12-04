@@ -3721,6 +3721,8 @@ impl App {
         let mut pt = POINT { x, y };
         unsafe {
             ClientToScreen(self.hwnd, &mut pt);
+            // Без этого меню может не закрыться по клику вне него.
+            SetForegroundWindow(self.hwnd);
         }
         let cmd = unsafe {
             TrackPopupMenu(
@@ -3735,6 +3737,7 @@ impl App {
         };
         unsafe {
             DestroyMenu(menu);
+            let _ = PostMessageW(self.hwnd, WM_NULL, 0, 0);
         }
 
         match cmd as u32 {

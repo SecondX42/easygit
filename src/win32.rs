@@ -184,6 +184,7 @@ pub struct BITMAPINFO {
 }
 
 // ---- Сообщения ----
+pub const WM_NULL: UINT = 0x0000;
 pub const WM_CREATE: UINT = 0x0001;
 pub const WM_DESTROY: UINT = 0x0002;
 pub const WM_SIZE: UINT = 0x0005;
@@ -405,6 +406,7 @@ extern "system" {
     pub fn ReleaseCapture() -> BOOL;
     pub fn GetDpiForWindow(hwnd: HWND) -> u32;
     pub fn SetFocus(hwnd: HWND) -> HWND;
+    pub fn SetForegroundWindow(hwnd: HWND) -> BOOL;
     pub fn SetWindowTextW(hwnd: HWND, text: LPCWSTR) -> BOOL;
     pub fn TrackMouseEvent(t: *mut TRACKMOUSEEVENT) -> BOOL;
     pub fn OpenClipboard(hwnd: HWND) -> BOOL;
