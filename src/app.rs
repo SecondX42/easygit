@@ -529,14 +529,6 @@ impl App {
         });
     }
 
-    fn commit_subject(&self, hash: &str) -> String {
-        self.commits
-            .iter()
-            .find(|c| c.hash == hash)
-            .map(|c| c.subject.clone())
-            .unwrap_or_default()
-    }
-
     fn load_detail(&mut self) {
         self.file_rects.clear();        let Some(hash) = self.sel_hash.clone() else { return };
         if let Some(d) = self.detail_cache.get(&hash) {
@@ -1448,25 +1440,11 @@ impl App {
         let graph_w = (lane_w * self.lanes.max(1) as f32).round() as i32 + self.s(10.0);
         let gutter_w = pad + graph_w;
 
-        // При узкой истории (diff справа) колонки скрываются по очереди, чтобы
-        // сообщению осталось разумное место. Точное время — сразу после ID.
-        let show_date = list.w >= self.s(760.0);
-        let show_author = list.w >= self.s(600.0);
-        let show_time = list.w >= self.s(430.0);
-        let date_w = if show_date { self.s(68.0) } else { 0 };
-        let time_w = if show_time { self.s(88.0) } else { 0 };
-        let author_w = if show_author {
-            self.s(140.0).min(list.w / 5)
-        } else {
-            0
-        };
-        let date_x = list.right() - pad - self.s(14.0) - date_w;
-        let author_x = date_x - author_w - if show_author { self.s(10.0) } else { 0 };
-        let time_x = author_x - time_w - if show_time { self.s(10.0) } else { 0 };
-        let hash_w = self.s(54.0);
-        let hash_x = time_x - hash_w - self.s(10.0);
+        // ID, время и автор больше не занимают колонки в списке: они видны в
+        // подсказке, а сообщению достаётся вся оставшаяся ширина.
+        let content_right = list.right() - pad - self.s(14.0);
         let subj_x = list.x + gutter_w + self.s(10.0);
-        let subj_w = (hash_x - subj_x - self.s(8.0)).max(0);
+        let subj_w = (content_right - subj_x).max(0);
 
         // --- заголовок таблицы ---
         p.text(
@@ -1483,47 +1461,13 @@ impl App {
                 Rect::new(
                     list.x + self.s(78.0),
                     g.center_head.y,
-                    (hash_x - list.x - self.s(90.0)).max(0),
+                    (content_right - list.x - self.s(90.0)).max(0),
                     g.center_head.h,
                 ),
                 TEXT_FAINT,
                 self.fonts.small,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
-            p.text(
-                "ID",
-                Rect::new(hash_x, g.center_head.y, hash_w, g.center_head.h),
-                TEXT_FAINT,
-                self.fonts.small,
-                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-            if show_author {
-                p.text(
-                    "АВТОР",
-                    Rect::new(author_x, g.center_head.y, author_w, g.center_head.h),
-                    TEXT_FAINT,
-                    self.fonts.small,
-                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
-            }
-            if show_time {
-                p.text(
-                    "ВРЕМЯ",
-                    Rect::new(time_x, g.center_head.y, time_w, g.center_head.h),
-                    TEXT_FAINT,
-                    self.fonts.small,
-                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
-            }
-            if show_date {
-                p.text(
-                    "ДАТА",
-                    Rect::new(date_x, g.center_head.y, date_w, g.center_head.h),
-                    TEXT_FAINT,
-                    self.fonts.small,
-                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
-            }
         }
         p.fill(
             Rect::new(g.center.x, g.center_head.bottom() - 1, g.center_head.w, 1),
@@ -1665,7 +1609,7 @@ impl App {
 
             let subject_end = subj_x + sw;
             let mut suffix_x = subject_end + self.s(8.0);
-            let chips_right = hash_x - self.s(8.0);
+            let chips_right = content_right;
             let chip_h = self.s(16.0);
             let mut chips_end = subject_end;
             let mut hidden = 0;
@@ -1731,7 +1675,7 @@ impl App {
                     subject_end
                 };
                 let lx = after + self.s(10.0);
-                if sw > 0 && lx + label_w <= hash_x - self.s(8.0) {
+                if sw > 0 && lx + label_w <= content_right {
                     p.text(
                         label,
                         Rect::new(lx, y, label_w + self.s(2.0), rr.h),
@@ -1742,45 +1686,7 @@ impl App {
                 }
             }
 
-            // --- короткий ID ---
-            p.text(
-                &c.short,
-                Rect::new(hash_x, y, hash_w, rr.h),
-                TEXT_FAINT,
-                self.fonts.mono_small,
-                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-
-            // --- точное время коммита ---
-            if show_time {
-                p.text(
-                    &util::compact_time(c.time),
-                    Rect::new(time_x, y, time_w, rr.h),
-                    TEXT_FAINT,
-                    self.fonts.mono_small,
-                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
-            }
-
-            // --- автор и дата ---
-            if show_author {
-                p.text(
-                    &c.author,
-                    Rect::new(author_x, y, author_w, rr.h),
-                    TEXT_FAINT,
-                    self.fonts.small,
-                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-            }
-            if show_date {
-                p.text(
-                    &util::relative_short(c.time),
-                    Rect::new(date_x, y, date_w, rr.h),
-                    TEXT_FAINT,
-                    self.fonts.small,
-                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-            }
+            // --- короткий ID и время теперь в подсказке, а не в строке ---
 
             if selected {
                 // Дорожки, которые идут ниже выбранного коммита, продлеваем
@@ -2583,15 +2489,23 @@ fn strip_subject(body: &str, subject: &str) -> String {
     }
 }
 
-/// Тело коммита без первой строки (subject) — для всплывающей подсказки.
-fn tooltip_text(body: &str, subject: &str) -> Option<String> {
-    let text = strip_subject(body, subject);
-    let text = text.trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
+/// Полный текст подсказки: ID, автор, время и описание коммита.
+fn commit_tooltip(c: &git::Commit, body: &str) -> String {
+    let mut text = format!(
+        "{}  ·  {}  ·  {}  ·  {}\n{}",
+        c.short,
+        c.author,
+        util::compact_time(c.time),
+        util::relative_short(c.time),
+        c.subject
+    );
+    let rest = strip_subject(body, &c.subject);
+    let rest = rest.trim();
+    if !rest.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(rest);
     }
+    text
 }
 
 /// Имя файла без каталогов — для шапки diff и списка файлов.
@@ -2670,9 +2584,8 @@ impl App {
             return;
         }
         let Some(d) = self.detail_cache.get(hash) else { return };
-        let subject = self.commit_subject(hash);
-        let text = tooltip_text(&d.body, &subject);
-        self.tooltip = text;
+        let Some(c) = self.commits.get(i) else { return };
+        self.tooltip = Some(commit_tooltip(c, &d.body));
         self.invalidate();
     }
 
@@ -2701,10 +2614,9 @@ impl App {
         }
         let Some(c) = self.commits.get(i) else { return };
         let hash = c.hash.clone();
-        let subject = c.subject.clone();
         let merge = c.parents.len() > 1;
         if let Some(d) = self.detail_cache.get(&hash) {
-            self.tooltip = tooltip_text(&d.body, &subject);
+            self.tooltip = Some(commit_tooltip(c, &d.body));
             self.invalidate();
             return;
         }
