@@ -1529,11 +1529,13 @@ impl App {
                 - self.scroll;
             let y = yf.round() as i32;
             let rr = Rect::new(list.x, y, list.w, row_h as i32);
-            if rr.bottom() < list.y || rr.y > list.bottom() {
+            let selected = i == self.sel;
+            // Раскрытый блок выбранного коммита виден, даже когда сама строка
+            // уехала за верх списка, поэтому выбранную строку не отбрасываем.
+            if !selected && (rr.bottom() < list.y || rr.y > list.bottom()) {
                 continue;
             }
 
-            let selected = i == self.sel;
             let hovered = self.hover == Hover::Row(i);
             let merge = c.parents.len() > 1;
             let lane = lane_color(c.lane);
