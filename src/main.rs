@@ -205,6 +205,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 0
             }
+            WM_CHAR => {
+                if let Some(a) = get_app(hwnd) {
+                    a.on_char(wp as u16);
+                }
+                0
+            }
             WM_SETCURSOR => {
                 if lo_word(lp) as LRESULT != HTCLIENT {
                     return DefWindowProcW(hwnd, msg, wp, lp);

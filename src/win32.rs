@@ -249,13 +249,16 @@ pub const DWMWCP_ROUND: i32 = 2;
 // ---- Клавиши ----
 pub const VK_SHIFT: usize = 0x10;
 pub const VK_CONTROL: usize = 0x11;
+pub const VK_RETURN: usize = 0x0D;
 pub const VK_C: usize = 0x43;
+pub const VK_F: usize = 0x46;
 pub const VK_HOME: usize = 0x24;
 pub const VK_END: usize = 0x23;
 pub const VK_UP: usize = 0x26;
 pub const VK_DOWN: usize = 0x28;
 pub const VK_PRIOR: usize = 0x21;
 pub const VK_NEXT: usize = 0x22;
+pub const VK_F3: usize = 0x72;
 pub const VK_F5: usize = 0x74;
 pub const VK_ESCAPE: usize = 0x1B;
 

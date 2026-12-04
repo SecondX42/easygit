@@ -74,6 +74,7 @@ enum Hover {
     BtnClose,
     BtnDiffClose,
     BtnDiffWrap,
+    BtnFindClose,
     SplitDiff,
     ThumbMain,
     ThumbDiff,
@@ -247,6 +248,9 @@ struct Geom {
     list: Rect,
     diff: Rect,
     diff_head: Rect,
+    /// Панель поиска по diff; нулевой высоты, когда закрыта.
+    diff_find: Rect,
+    diff_find_close: Rect,
     diff_body: Rect,
     split_diff: Rect,
     btn_diff_close: Rect,
@@ -320,6 +324,13 @@ pub struct App {
     diff_sel: Option<(usize, usize)>,
     /// Строка, с которой начали выделение (для Shift+клика и протяжки).
     diff_anchor: Option<usize>,
+
+    /// Inline-поиск по тексту открытого diff.
+    find_open: bool,
+    find_query: String,
+    /// Совпадения: (строка diff, байтовое начало, байтовый конец).
+    find_matches: Vec<(usize, usize, usize)>,
+    find_cur: usize,
 
     dpi: u32,
     scale: f32,
@@ -398,6 +409,10 @@ impl App {
             diff_jump: false,
             diff_sel: None,
             diff_anchor: None,
+            find_open: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_cur: 0,
             dpi,
             scale: dpi as f32 / 96.0,
             cw: 0,
@@ -629,6 +644,7 @@ impl App {
         self.diff_mark_lines.clear();
         self.diff_sel = None;
         self.diff_anchor = None;
+        self.find_reset();
         self.spawn_job(move || {
             let res = git::diff(&root, &hash, &path, old_path.as_deref(), merge);
             JobResult::Diff { gen, hash, path, old_path, res }
@@ -648,6 +664,7 @@ impl App {
         self.diff_mark_lines.clear();
         self.diff_sel = None;
         self.diff_anchor = None;
+        self.find_reset();
         match res {
             Ok(mut d) => {
                 self.diff_error = None;
@@ -675,6 +692,7 @@ impl App {
     fn clear_diff(&mut self) {
         self.diff_sel = None;
         self.diff_anchor = None;
+        self.find_reset();
         if self.diff.is_none()
             && self.diff_img.is_none()
             && self.diff_path.is_none()
@@ -945,11 +963,24 @@ impl App {
         let split_diff = Rect::new(diff.x - self.s(3.0), diff.y, self.s(6.0), diff.h);
         let diff_head_h = self.s(44.0).min(diff.h);
         let diff_head = Rect::new(diff.x, diff.y, diff.w, diff_head_h);
+        // Панель поиска живёт между шапкой diff и телом и сдвигает тело вниз.
+        let find_h = if self.find_open && self.diff_path.is_some() {
+            self.s(28.0).min((diff.h - diff_head_h).max(0))
+        } else {
+            0
+        };
+        let diff_find = Rect::new(diff.x, diff.y + diff_head_h, diff.w, find_h);
+        let diff_find_close = Rect::new(
+            diff.right() - self.s(30.0),
+            diff_find.y + (find_h - self.s(18.0)).max(0) / 2,
+            self.s(20.0),
+            self.s(18.0),
+        );
         let diff_body = Rect::new(
             diff.x,
-            diff.y + diff_head_h,
+            diff.y + diff_head_h + find_h,
             diff.w,
-            (diff.h - diff_head_h).max(0),
+            (diff.h - diff_head_h - find_h).max(0),
         );
         let btn_diff_close = Rect::new(
             diff.right() - self.s(34.0),
@@ -979,6 +1010,8 @@ impl App {
             list,
             diff,
             diff_head,
+            diff_find,
+            diff_find_close,
             diff_body,
             split_diff,
             btn_diff_close,
@@ -1065,6 +1098,11 @@ impl App {
 
     fn diff_line_selected(&self, i: usize) -> bool {
         self.diff_sel_range().is_some_and(|(a, b)| i >= a && i <= b)
+    }
+
+    /// Экранный X начала фрагмента строки с учётом горизонтальной прокрутки.
+    fn diff_run_screen_x(&self, text_x: i32, run: &DiffRun, hx: i32) -> i32 {
+        text_x + run.x - hx
     }
 
     /// Индекс строки diff по Y с учётом прокрутки. Ниже последней строки — None.
@@ -1166,6 +1204,9 @@ impl App {
             }
             if self.diff_path.is_some() && g.btn_diff_wrap.contains(x, y) {
                 return Hover::BtnDiffWrap;
+            }
+            if g.diff_find.h > 0 && g.diff_find_close.contains(x, y) {
+                return Hover::BtnFindClose;
             }
             if g.diff.contains(x, y) {
                 if let Some((track, _)) = self.hscrollbar(g.diff_body) {
@@ -2121,6 +2162,156 @@ impl App {
         self.diff_runs = runs;
     }
 
+    /// Панель поиска: подпись, поле запроса, счётчик совпадений и крестик.
+    /// Все фигуры рисуются до текста: GDI+ и GDI нельзя смешивать.
+    fn draw_diff_find(&self, p: &mut Painter, g: &Geom) {
+        let f = g.diff_find;
+        if f.h <= 0 {
+            return;
+        }
+        p.fill(f, PANEL);
+        p.fill(Rect::new(f.x, f.bottom() - 1, f.w, 1), LINE);
+
+        let pad = self.s(PAD);
+        let label = "Поиск";
+        let label_w = p.text_width(label, self.fonts.small);
+        let total = self.find_matches.len();
+        let cur = if total > 0 {
+            self.find_cur.min(total - 1) + 1
+        } else {
+            0
+        };
+        let right = g.diff_find_close.x - self.s(10.0);
+        let cur_s = cur.to_string();
+        let rest_s = format!("/{total}");
+        let (counter_left, counter_text) = if total == 0 {
+            let text = if self.find_query.is_empty() {
+                "0/0"
+            } else {
+                "нет совпадений"
+            };
+            let w = p.text_width(text, self.fonts.small);
+            (right - w, text)
+        } else {
+            let cw1 = p.text_width(&cur_s, self.fonts.small);
+            let rw = p.text_width(&rest_s, self.fonts.small);
+            (right - cw1 - rw, "")
+        };
+        let field_x = f.x + pad + label_w + self.s(10.0);
+        let field = Rect::new(
+            field_x,
+            f.y + self.s(4.0),
+            (counter_left - self.s(10.0) - field_x).max(0),
+            (f.h - self.s(8.0)).max(0),
+        );
+
+        p.round(field, self.s(3.0) as f32, PANEL_2);
+        p.round_stroke(field, self.s(3.0) as f32, 1.0, LINE_SOFT);
+        let close_hot = self.hover == Hover::BtnFindClose;
+        if close_hot {
+            p.round(g.diff_find_close, self.s(4.0) as f32, BTN_HOVER);
+        }
+        let cc = if close_hot { TEXT } else { TEXT_DIM };
+        let cx = g.diff_find_close.x + g.diff_find_close.w / 2;
+        let cy = g.diff_find_close.y + g.diff_find_close.h / 2;
+        let d = self.s(4.0);
+        p.line(
+            (cx - d) as f32,
+            (cy - d) as f32,
+            (cx + d) as f32,
+            (cy + d) as f32,
+            1.2,
+            cc,
+        );
+        p.line(
+            (cx + d) as f32,
+            (cy - d) as f32,
+            (cx - d) as f32,
+            (cy + d) as f32,
+            1.2,
+            cc,
+        );
+
+        let inner = field.inset(self.s(6.0));
+        let placeholder = "Поиск по файлу";
+        let ph_w = p.text_width(placeholder, self.fonts.mono_small);
+        let query_w = p.text_width(&self.find_query, self.fonts.mono_small);
+        let query_x = if query_w <= inner.w {
+            inner.x
+        } else {
+            // Запрос длиннее поля: показываем хвост, чтобы был виден ввод.
+            inner.x - (query_w - inner.w)
+        };
+        let caret_x = if self.find_query.is_empty() {
+            (inner.x + ph_w + self.s(2.0)).min(inner.right() - 1)
+        } else if query_w <= inner.w {
+            inner.x + query_w
+        } else {
+            inner.right() - 1
+        };
+        let caret_h = (inner.h - self.s(4.0)).max(1);
+        p.fill(
+            Rect::new(caret_x, inner.y + self.s(2.0), self.s(1.0).max(1), caret_h),
+            ACCENT,
+        );
+
+        p.text(
+            label,
+            Rect::new(f.x + pad, f.y, label_w + 2, f.h),
+            TEXT_FAINT,
+            self.fonts.small,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        if total == 0 {
+            p.text(
+                counter_text,
+                Rect::new(counter_left, f.y, right - counter_left + 2, f.h),
+                TEXT_FAINT,
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        } else {
+            let cw1 = p.text_width(&cur_s, self.fonts.small);
+            p.text(
+                &cur_s,
+                Rect::new(counter_left, f.y, cw1 + 2, f.h),
+                ACCENT,
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            p.text(
+                &rest_s,
+                Rect::new(counter_left + cw1, f.y, right - counter_left - cw1 + 2, f.h),
+                TEXT_FAINT,
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
+
+        if field.w <= 0 || field.h <= 0 {
+            return;
+        }
+        if self.find_query.is_empty() {
+            p.text(
+                placeholder,
+                Rect::new(inner.x, inner.y, inner.w, inner.h),
+                TEXT_FAINT,
+                self.fonts.mono_small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        } else {
+            let saved = p.clip(field);
+            p.text(
+                &self.find_query,
+                Rect::new(query_x, inner.y, query_w.max(1) + 2, inner.h),
+                TEXT,
+                self.fonts.mono_small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            p.unclip(saved);
+        }
+    }
+
     fn draw_diff(&mut self, p: &mut Painter, g: &Geom) {
         if g.diff.h <= 0 {
             return;
@@ -2254,6 +2445,10 @@ impl App {
             }
         }
 
+        if g.diff_find.h > 0 {
+            self.draw_diff_find(p, g);
+        }
+
         let body = g.diff_body;
         if body.h <= 0 {
             return;
@@ -2341,7 +2536,7 @@ impl App {
         }
         // После загрузки прыгаем к первой правке: файл показан целиком, и начало
         // файла далеко не всегда то место, ради которого его открыли.
-        if self.diff_jump {
+        if self.diff_jump && !(self.find_open && !self.find_matches.is_empty()) {
             let mut off = 0.0f32;
             let mut target = 0.0f32;
             if let Some(d) = &self.diff {
@@ -2449,6 +2644,31 @@ impl App {
                             }
                         }
                     }
+                }
+                // Совпадения поиска — поверх фона строки и правок, под текстом.
+                let mut mi = self.find_matches.partition_point(|m| m.0 < i);
+                while mi < self.find_matches.len() && self.find_matches[mi].0 == i {
+                    let (_, ma, mb) = self.find_matches[mi];
+                    let color = if mi == self.find_cur {
+                        tint(YELLOW, PANEL_2, 0.38)
+                    } else {
+                        tint(YELLOW, PANEL_2, 0.22)
+                    };
+                    for run in runs {
+                        let a = (run.start as usize).max(ma).min(line.text.len());
+                        let b = (run.end as usize).min(mb).min(line.text.len());
+                        if a < b {
+                            let x = self.diff_run_screen_x(text_x, run, hx)
+                                + cells_width(&line.text[run.start as usize..a], cw);
+                            let w = cells_width(&line.text[a..b], cw);
+                            let x0 = x.max(text_x);
+                            let x1 = (x + w).min(text_x + text_w);
+                            if x0 < x1 {
+                                p.fill(Rect::new(x0, rr.y + run.y, x1 - x0, first_h), color);
+                            }
+                        }
+                    }
+                    mi += 1;
                 }
                 if hunk {
                     for run in runs {
@@ -2909,7 +3129,9 @@ impl App {
         self.clear_tooltip();
         let g = self.geom();
         // Клик вне строк diff снимает выделение (контекстное меню сюда не идёт).
-        if !g.diff_body.contains(x, y) {
+        // Панель поиска — исключение: работа с ней не трогает выделение строк.
+        let in_find = g.diff_find.h > 0 && g.diff_find.contains(x, y);
+        if !g.diff_body.contains(x, y) && !in_find {
             self.diff_sel = None;
             self.diff_anchor = None;
         }
@@ -2933,6 +3155,7 @@ impl App {
             Hover::Row(i) => self.select(i),
             Hover::BtnDiffClose => self.clear_diff(),
             Hover::BtnDiffWrap => self.toggle_diff_wrap(),
+            Hover::BtnFindClose => self.close_find(),
             Hover::FileRow(i) => {
                 if let Some(f) = self.detail.as_ref().and_then(|d| d.files.get(i)) {
                     let path = f.path.clone();
@@ -3176,10 +3399,157 @@ impl App {
         }
     }
 
+    /// Полный сброс поиска — при смене файла, очистке diff и загрузке новых
+    /// данных. Панель закрывается, запрос и совпадения забываются.
+    fn find_reset(&mut self) {
+        self.find_open = false;
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.find_cur = 0;
+    }
+
+    /// Закрыть панель, сняв подсветку, но не очищая запрос.
+    fn close_find(&mut self) {
+        if !self.find_open && self.find_matches.is_empty() {
+            return;
+        }
+        self.find_open = false;
+        self.find_matches.clear();
+        self.find_cur = 0;
+        self.invalidate();
+    }
+
+    /// Ctrl+F: открыть панель или закрыть её. Работает только при открытом файле.
+    fn toggle_find(&mut self) {
+        if self.diff_path.is_none() {
+            return;
+        }
+        if self.find_open {
+            self.close_find();
+            return;
+        }
+        self.find_open = true;
+        self.find_query_changed();
+    }
+
+    /// Пересчитать совпадения по всем строкам diff (включая Hunk/Meta).
+    /// Регистр не важен; байтовые индексы всегда берём из исходной строки.
+    fn recompute_find(&mut self) {
+        self.find_matches.clear();
+        let query = self.find_query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let Some(d) = &self.diff else { return };
+        let lower_query = query.to_lowercase();
+        if lower_query.is_empty() {
+            return;
+        }
+        let mut found: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, line) in d.lines.iter().enumerate() {
+            let text = &line.text;
+            if text.is_empty() {
+                continue;
+            }
+            let lower = text.to_lowercase();
+            if lower.len() == text.len() {
+                // Длины совпали — байтовые смещения можно переносить на оригинал,
+                // но границы символов всё равно проверяем.
+                let mut from = 0usize;
+                while from < lower.len() {
+                    let Some(p) = lower[from..].find(&lower_query) else { break };
+                    let a = from + p;
+                    let b = a + lower_query.len();
+                    if text.is_char_boundary(a) && text.is_char_boundary(b) {
+                        found.push((i, a, b));
+                    }
+                    let step = lower[a..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    from = a + step.max(1);
+                }
+            } else {
+                // `to_lowercase` изменил длину — ищем точное вхождение в оригинале.
+                let mut from = 0usize;
+                while from < text.len() {
+                    let Some(p) = text[from..].find(&query) else { break };
+                    let a = from + p;
+                    let b = a + query.len();
+                    found.push((i, a, b));
+                    let step = text[a..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    from = a + step.max(1);
+                }
+            }
+        }
+        self.find_matches = found;
+    }
+
+    /// Запрос изменился: совпадения пересчитаны, текущее — первое.
+    fn find_query_changed(&mut self) {
+        self.recompute_find();
+        self.find_cur = 0;
+        self.find_scroll_to_cur();
+        self.invalidate();
+    }
+
+    /// Перейти к следующему/предыдущему совпадению по кругу.
+    fn find_step(&mut self, forward: bool) {
+        let n = self.find_matches.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.find_cur.min(n - 1);
+        self.find_cur = if forward {
+            (cur + 1) % n
+        } else if cur == 0 {
+            n - 1
+        } else {
+            cur - 1
+        };
+        self.find_scroll_to_cur();
+        self.invalidate();
+    }
+
+    /// Прокрутить diff так, чтобы строка текущего совпадения была примерно
+    /// по центру. Высоты строк к этому моменту уже измерены при отрисовке.
+    fn find_scroll_to_cur(&mut self) {
+        let Some(&(line, _, _)) = self.find_matches.get(self.find_cur) else { return };
+        if line >= self.diff_heights.len() {
+            return;
+        }
+        let body = self.geom().diff_body;
+        if body.h <= 0 {
+            return;
+        }
+        let mut off = 0.0f32;
+        for &h in &self.diff_heights[..line] {
+            off += h as f32;
+        }
+        let h = self.diff_heights[line] as f32;
+        let maxs = (self.diff_content_h() - body.h as f32).max(0.0);
+        self.diff_scroll = (off + h * 0.5 - body.h as f32 * 0.5).clamp(0.0, maxs);
+        self.diff_jump = false;
+    }
+
     pub fn on_key(&mut self, vk: usize) {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
         // Ctrl+C — копировать выделение diff, иначе путь открытого файла.
-        if vk == VK_C && unsafe { GetKeyState(VK_CONTROL as i32) } < 0 {
+        if vk == VK_C && ctrl {
             self.copy_diff_selection();
+            return;
+        }
+        // Ctrl+F — панель поиска (только когда файл действительно открыт).
+        if vk == VK_F && ctrl {
+            self.toggle_find();
+            return;
+        }
+        if self.find_open {
+            // В режиме поиска не даём стрелкам уводить выбор коммита и закрывать
+            // diff: обрабатываем только навигацию по совпадениям и выход.
+            if vk == VK_ESCAPE {
+                self.close_find();
+            } else if vk == VK_RETURN || vk == VK_F3 {
+                self.find_step(!shift);
+            }
             return;
         }
         let n = self.commits.len();
@@ -3225,6 +3595,28 @@ impl App {
         }
     }
 
+    /// WM_CHAR: ввод запроса, пока открыта панель поиска. Вне поиска символы
+    /// игнорируются — окно не имеет других текстовых полей.
+    pub fn on_char(&mut self, ch: u16) {
+        if !self.find_open {
+            return;
+        }
+        if ch == 0x08 {
+            if self.find_query.pop().is_some() {
+                self.find_query_changed();
+            }
+            return;
+        }
+        if ch < 0x20 || ch == 0x7F {
+            return;
+        }
+        // Суррогатные единицы не собираем: ввод идёт по одному UTF-16 символу.
+        if let Some(c) = char::from_u32(ch as u32) {
+            self.find_query.push(c);
+            self.find_query_changed();
+        }
+    }
+
     pub fn cursor_kind(&self) -> usize {
         match self.hover {
             Hover::SplitDiff => IDC_SIZEWE,
@@ -3235,6 +3627,7 @@ impl App {
             | Hover::BtnClose
             | Hover::BtnDiffClose
             | Hover::BtnDiffWrap
+            | Hover::BtnFindClose
             | Hover::EmptyOpen
             | Hover::FileRow(_)
             | Hover::MiniDiff
