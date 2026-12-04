@@ -201,7 +201,9 @@ pub const WM_MOUSEMOVE: UINT = 0x0200;
 pub const WM_LBUTTONDOWN: UINT = 0x0201;
 pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
+pub const WM_RBUTTONUP: UINT = 0x0205;
 pub const WM_MOUSEWHEEL: UINT = 0x020A;
+pub const WM_CONTEXTMENU: UINT = 0x007B;
 pub const WM_TIMER: UINT = 0x0113;
 pub const WM_MOUSELEAVE: UINT = 0x02A3;
 pub const WM_DPICHANGED: UINT = 0x02E0;
@@ -245,6 +247,9 @@ pub const DWMWA_BORDER_COLOR: u32 = 34;
 pub const DWMWCP_ROUND: i32 = 2;
 
 // ---- Клавиши ----
+pub const VK_SHIFT: usize = 0x10;
+pub const VK_CONTROL: usize = 0x11;
+pub const VK_C: usize = 0x43;
 pub const VK_HOME: usize = 0x24;
 pub const VK_END: usize = 0x23;
 pub const VK_UP: usize = 0x26;
@@ -266,6 +271,17 @@ pub const IDC_SIZENS: usize = 32645;
 // ---- GDI ----
 pub const TRANSPARENT: i32 = 1;
 pub const SRCCOPY: u32 = 0x00CC_0020;
+
+// ---- Буфер обмена ----
+pub const CF_UNICODETEXT: UINT = 13;
+pub const GMEM_MOVEABLE: UINT = 0x0002;
+
+// ---- Контекстное меню ----
+pub const MF_STRING: UINT = 0x0000;
+pub const MF_GRAYED: UINT = 0x0001;
+pub const MF_SEPARATOR: UINT = 0x0800;
+pub const TPM_RETURNCMD: UINT = 0x0100;
+pub const TPM_RIGHTBUTTON: UINT = 0x0002;
 
 // ---- GDI+ ----
 pub const SMOOTHING_ANTIALIAS: i32 = 4;
@@ -392,6 +408,19 @@ extern "system" {
     pub fn EmptyClipboard() -> BOOL;
     pub fn SetClipboardData(fmt: UINT, mem: isize) -> isize;
     pub fn CloseClipboard() -> BOOL;
+    pub fn GetKeyState(vk: i32) -> i16;
+    pub fn CreatePopupMenu() -> HMENU;
+    pub fn AppendMenuW(menu: HMENU, flags: UINT, id: usize, text: LPCWSTR) -> BOOL;
+    pub fn DestroyMenu(menu: HMENU) -> BOOL;
+    pub fn TrackPopupMenu(
+        menu: HMENU,
+        flags: UINT,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: HWND,
+        rect: *const RECT,
+    ) -> i32;
     pub fn SetProcessDpiAwarenessContext(ctx: isize) -> BOOL;
     pub fn SetProcessDPIAware() -> BOOL;
     pub fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
@@ -563,4 +592,33 @@ pub fn ptr_lit(id: usize) -> LPCWSTR {
 pub fn cref(argb: u32) -> u32 {
     // В COLORREF порядок байт обратный: 0x00BBGGRR.
     ((argb & 0x0000_00FF) << 16) | (argb & 0x0000_FF00) | ((argb >> 16) & 0x0000_00FF)
+}
+
+/// Положить текст в буфер обмена (UTF-16 с завершающим NUL). Ошибки
+/// игнорируются: буфер обмена — не критичная часть интерфейса.
+pub fn copy_text(text: &str) {
+    unsafe {
+        if OpenClipboard(HWND::NULL) == 0 {
+            return;
+        }
+        if EmptyClipboard() != 0 {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = wide.len() * std::mem::size_of::<u16>();
+            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if mem != 0 {
+                let dst = GlobalLock(mem);
+                if dst.is_null() {
+                    GlobalFree(mem);
+                } else {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst as *mut u16, wide.len());
+                    GlobalUnlock(mem);
+                    // После успешного SetClipboardData память принадлежит системе.
+                    if SetClipboardData(CF_UNICODETEXT, mem) == 0 {
+                        GlobalFree(mem);
+                    }
+                }
+            }
+        }
+        CloseClipboard();
+    }
 }

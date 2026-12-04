@@ -22,6 +22,15 @@ const TOOLTIP_DELAY: UINT = 700;
 /// Период анимации GIF: кадры обычно 50–100 мс, 25 мс достаточно точно.
 const ANIM_TICK: UINT = 25;
 
+/// Команды контекстного меню.
+const CTX_COPY: u32 = 1;
+const CTX_COPY_LINE: u32 = 2;
+const CTX_COPY_PATH: u32 = 3;
+const CTX_SELECT_ALL: u32 = 4;
+const CTX_COMMIT_ID: u32 = 5;
+const CTX_COMMIT_MSG: u32 = 6;
+const CTX_FILE_PATH: u32 = 7;
+
 const FW_NORMAL: i32 = 400;
 const FW_SEMIBOLD: i32 = 600;
 const CLEARTYPE: u32 = 5;
@@ -80,6 +89,8 @@ enum Drag {
     ThumbDiff { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDiffH { grab_x: i32, scroll0: i32, thumb_w: i32 },
     MiniDiff,
+    /// Выделение строк diff протяжкой; якорь лежит в `diff_anchor`.
+    SelectDiff,
 }
 
 /// Один окрашенный фрагмент diff-строки в координатах текстовой области.
@@ -305,6 +316,10 @@ pub struct App {
     diff_gen: u64,
     /// Прокрутить к первой правке после загрузки diff (файл показан целиком).
     diff_jump: bool,
+    /// Выделение строк diff: (первая, последняя включительно).
+    diff_sel: Option<(usize, usize)>,
+    /// Строка, с которой начали выделение (для Shift+клика и протяжки).
+    diff_anchor: Option<usize>,
 
     dpi: u32,
     scale: f32,
@@ -381,6 +396,8 @@ impl App {
             diff_mark_lines: Vec::new(),
             diff_gen: 0,
             diff_jump: false,
+            diff_sel: None,
+            diff_anchor: None,
             dpi,
             scale: dpi as f32 / 96.0,
             cw: 0,
@@ -610,6 +627,8 @@ impl App {
         self.diff_line_runs.clear();
         self.diff_marks.clear();
         self.diff_mark_lines.clear();
+        self.diff_sel = None;
+        self.diff_anchor = None;
         self.spawn_job(move || {
             let res = git::diff(&root, &hash, &path, old_path.as_deref(), merge);
             JobResult::Diff { gen, hash, path, old_path, res }
@@ -627,6 +646,8 @@ impl App {
         self.diff_line_runs.clear();
         self.diff_marks.clear();
         self.diff_mark_lines.clear();
+        self.diff_sel = None;
+        self.diff_anchor = None;
         match res {
             Ok(mut d) => {
                 self.diff_error = None;
@@ -652,6 +673,8 @@ impl App {
     /// Очистить содержимое diff. Сама панель остаётся на месте — интерфейс не
     /// прыгает, когда файл ещё не выбран.
     fn clear_diff(&mut self) {
+        self.diff_sel = None;
+        self.diff_anchor = None;
         if self.diff.is_none()
             && self.diff_img.is_none()
             && self.diff_path.is_none()
@@ -1026,6 +1049,47 @@ impl App {
         let range = (track.w - thumb.w).max(1) as f32;
         let ratio = ((x - track.x) as f32 - thumb.w as f32 / 2.0) / range;
         self.diff_hscroll = (ratio.clamp(0.0, 1.0) * max as f32).round() as i32;
+    }
+
+    /// Выделение, приведённое к границам текущего diff.
+    fn diff_sel_range(&self) -> Option<(usize, usize)> {
+        let (a, b) = self.diff_sel?;
+        let n = self.diff.as_ref().map(|d| d.lines.len()).unwrap_or(0);
+        if n == 0 {
+            return None;
+        }
+        let a = a.min(n - 1);
+        let b = b.min(n - 1);
+        Some((a.min(b), a.max(b)))
+    }
+
+    fn diff_line_selected(&self, i: usize) -> bool {
+        self.diff_sel_range().is_some_and(|(a, b)| i >= a && i <= b)
+    }
+
+    /// Индекс строки diff по Y с учётом прокрутки. Ниже последней строки — None.
+    fn diff_line_at_y(&self, y: i32) -> Option<usize> {
+        if self.diff.is_none() || self.diff_heights.is_empty() {
+            return None;
+        }
+        let body = self.geom().diff_body;
+        let mut top = body.y + self.s(4.0) - self.diff_scroll.round() as i32;
+        for (i, &h) in self.diff_heights.iter().enumerate() {
+            if y < top + h {
+                return Some(i);
+            }
+            top += h;
+        }
+        None
+    }
+
+    /// Строка diff под точкой. Миникарта и полоса прокрутки справа не в счёт.
+    fn diff_line_at(&self, x: i32, y: i32) -> Option<usize> {
+        let body = self.geom().diff_body;
+        if !body.contains(x, y) || x >= body.right() - self.s(14.0) {
+            return None;
+        }
+        self.diff_line_at_y(y)
     }
 
     fn scrollbar(&self, area: Rect, content: f32, scroll: f32) -> Option<(Rect, Rect)> {
@@ -2313,6 +2377,13 @@ impl App {
                 if let Some(bg) = bg {
                     p.fill(Rect::new(body.x, rr.y, body.w, rr.h), bg);
                 }
+                // Выделение — поверх фона add/del/hunk и на всю ширину панели.
+                if self.diff_line_selected(i) {
+                    p.fill(
+                        Rect::new(body.x, rr.y, body.w, rr.h),
+                        tint(ACCENT, PANEL_2, 0.18),
+                    );
+                }
                 let (rs, rn) = self.diff_line_runs.get(i).copied().unwrap_or((0, 0));
                 let runs = &self.diff_runs[rs as usize..(rs + rn) as usize];
                 let hunk = matches!(line.kind, DiffKind::Hunk | DiffKind::Meta);
@@ -2837,6 +2908,11 @@ impl App {
     pub fn on_mouse_down(&mut self, x: i32, y: i32) {
         self.clear_tooltip();
         let g = self.geom();
+        // Клик вне строк diff снимает выделение (контекстное меню сюда не идёт).
+        if !g.diff_body.contains(x, y) {
+            self.diff_sel = None;
+            self.diff_anchor = None;
+        }
         let hit = self.hit_test(x, y);
         match hit {
             Hover::BtnOpen | Hover::EmptyOpen => self.open_folder_dialog(),
@@ -2920,7 +2996,22 @@ impl App {
                     }
                 }
             }
-            Hover::None => {}
+            Hover::None => {
+                if let Some(i) = self.diff_line_at(x, y) {
+                    let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+                    let anchor = if shift { self.diff_anchor.unwrap_or(i) } else { i };
+                    self.diff_anchor = Some(anchor);
+                    self.diff_sel = Some((anchor.min(i), anchor.max(i)));
+                    self.drag = Some(Drag::SelectDiff);
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                } else if g.diff_body.contains(x, y) {
+                    // Пустое место ниже последней строки — сброс.
+                    self.diff_sel = None;
+                    self.diff_anchor = None;
+                }
+            }
         }
         self.invalidate();
     }
@@ -2974,6 +3065,13 @@ impl App {
                     }
                 }
                 Drag::MiniDiff => self.mini_scroll_to(y, &g),
+                Drag::SelectDiff => {
+                    if let Some(a) = self.diff_anchor {
+                        if let Some(i) = self.diff_line_at_y(y) {
+                            self.diff_sel = Some((a.min(i), a.max(i)));
+                        }
+                    }
+                }
             }
             self.invalidate();
             return;
@@ -3044,11 +3142,59 @@ impl App {
         self.invalidate();
     }
 
+    /// Ctrl+C: строки выделения (без префиксов diff), иначе путь файла.
+    fn copy_diff_selection(&self) {
+        if let Some((a, b)) = self.diff_sel_range() {
+            let Some(d) = &self.diff else { return };
+            let mut text = String::new();
+            for line in d.lines.iter().take(b + 1).skip(a) {
+                text.push_str(&line.text);
+                text.push_str("\r\n");
+            }
+            if !text.is_empty() {
+                copy_text(&text);
+            }
+            return;
+        }
+        if let Some(path) = &self.diff_path {
+            copy_text(path);
+        }
+    }
+
+    fn copy_diff_line(&self, i: usize) {
+        if let Some(line) = self.diff.as_ref().and_then(|d| d.lines.get(i)) {
+            copy_text(&line.text);
+        }
+    }
+
+    fn select_all_diff(&mut self) {
+        let n = self.diff.as_ref().map(|d| d.lines.len()).unwrap_or(0);
+        if n > 0 {
+            self.diff_sel = Some((0, n - 1));
+            self.diff_anchor = Some(0);
+            self.invalidate();
+        }
+    }
+
     pub fn on_key(&mut self, vk: usize) {
+        // Ctrl+C — копировать выделение diff, иначе путь открытого файла.
+        if vk == VK_C && unsafe { GetKeyState(VK_CONTROL as i32) } < 0 {
+            self.copy_diff_selection();
+            return;
+        }
         let n = self.commits.len();
         match vk {
             VK_F5 => self.reload(),
-            VK_ESCAPE => self.clear_diff(),
+            VK_ESCAPE => {
+                // Сначала снимаем выделение, только потом закрываем diff.
+                if self.diff_sel.is_some() || self.diff_anchor.is_some() {
+                    self.diff_sel = None;
+                    self.diff_anchor = None;
+                    self.invalidate();
+                } else {
+                    self.clear_diff();
+                }
+            }
             VK_DOWN => {
                 if n > 0 {
                     self.select((self.sel + 1).min(n - 1));
@@ -3114,6 +3260,128 @@ impl App {
                 | Hover::BtnMax
                 | Hover::BtnClose
         )
+    }
+
+    /// Контекстное меню по правому клику (координаты клиентские).
+    /// `false` — точка на кастомной шапке, там решает DefWindowProc.
+    pub fn on_context_menu(&mut self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= self.cw || y >= self.ch {
+            return false;
+        }
+        let g = self.geom();
+        if y < g.header.h || self.drag.is_some() {
+            return false;
+        }
+        if self.repo.is_none() {
+            return true;
+        }
+
+        let hit = self.hit_test(x, y);
+        let diff_ctx = g.diff.contains(x, y);
+        let line = if diff_ctx { self.diff_line_at(x, y) } else { None };
+        let row = match hit {
+            Hover::Row(i) => Some(i),
+            _ => None,
+        };
+        let file = match hit {
+            Hover::FileRow(i) => Some(i),
+            _ => None,
+        };
+
+        // id == 0 — разделитель.
+        let mut items: Vec<(u32, &str, bool)> = Vec::new();
+        if diff_ctx {
+            items.push((CTX_COPY, "Копировать", self.diff_sel_range().is_some()));
+            items.push((CTX_COPY_LINE, "Копировать строку", line.is_some()));
+            items.push((CTX_COPY_PATH, "Копировать путь файла", self.diff_path.is_some()));
+            items.push((0, "", false));
+            items.push((
+                CTX_SELECT_ALL,
+                "Выделить всё",
+                self.diff.as_ref().is_some_and(|d| !d.lines.is_empty()),
+            ));
+        } else if row.is_some() {
+            items.push((CTX_COMMIT_ID, "Копировать ID коммита", true));
+            items.push((CTX_COMMIT_MSG, "Копировать сообщение коммита", true));
+        } else if file.is_some() {
+            items.push((CTX_FILE_PATH, "Копировать путь файла", true));
+        } else {
+            return true;
+        }
+
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return true;
+        }
+        for &(id, label, enabled) in &items {
+            unsafe {
+                if id == 0 {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                } else {
+                    let wide = to_wide(label);
+                    let flags = MF_STRING | if enabled { 0 } else { MF_GRAYED };
+                    AppendMenuW(menu, flags, id as usize, wide.as_ptr());
+                }
+            }
+        }
+
+        let mut pt = POINT { x, y };
+        unsafe {
+            ClientToScreen(self.hwnd, &mut pt);
+        }
+        let cmd = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                std::ptr::null(),
+            )
+        };
+        unsafe {
+            DestroyMenu(menu);
+        }
+
+        match cmd as u32 {
+            CTX_COPY => self.copy_diff_selection(),
+            CTX_COPY_LINE => {
+                if let Some(i) = line {
+                    self.copy_diff_line(i);
+                }
+            }
+            CTX_COPY_PATH => {
+                if let Some(path) = &self.diff_path {
+                    copy_text(path);
+                }
+            }
+            CTX_SELECT_ALL => self.select_all_diff(),
+            CTX_COMMIT_ID => {
+                if let Some(hash) = row.and_then(|i| self.commits.get(i)).map(|c| c.hash.clone()) {
+                    copy_text(&hash);
+                }
+            }
+            CTX_COMMIT_MSG => {
+                if let Some(msg) = row
+                    .and_then(|i| self.commits.get(i))
+                    .map(|c| c.subject.clone())
+                {
+                    copy_text(&msg);
+                }
+            }
+            CTX_FILE_PATH => {
+                if let Some(path) = file
+                    .and_then(|i| self.detail.as_ref().and_then(|d| d.files.get(i)))
+                    .map(|f| f.path.clone())
+                {
+                    copy_text(&path);
+                }
+            }
+            _ => {}
+        }
+        self.invalidate();
+        true
     }
 
     pub fn open_folder_dialog(&mut self) {

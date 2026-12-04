@@ -169,6 +169,30 @@ extern "system" fn wndproc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 0
             }
+            WM_CONTEXTMENU => {
+                // lParam — экранные координаты; при вызове с клавиатуры там -1,-1.
+                let mut pt = POINT { x: lo_word(lp), y: hi_word(lp) };
+                if pt.x == -1 && pt.y == -1 {
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(hwnd, &mut pt);
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    if pt.x < 0 || pt.y < 0 || pt.x >= rc.right || pt.y >= rc.bottom {
+                        pt = POINT { x: rc.right / 2, y: rc.bottom / 2 };
+                    }
+                } else {
+                    ScreenToClient(hwnd, &mut pt);
+                }
+                if let Some(a) = get_app(hwnd) {
+                    if a.on_context_menu(pt.x, pt.y) {
+                        0
+                    } else {
+                        DefWindowProcW(hwnd, msg, wp, lp)
+                    }
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            }
             WM_TIMER => {
                 if let Some(a) = get_app(hwnd) {
                     a.on_timer(wp);
