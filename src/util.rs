@@ -124,13 +124,13 @@ pub struct Settings {
     pub syntax: bool,
     pub minimap: bool,
     pub tooltips: bool,
-    /// Плавная анимация прокрутки колесом и клавишами.
-    pub smooth: bool,
+    /// Анимации интерфейса: плавная прокрутка и мигание каретки.
+    pub animations: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { wrap: true, syntax: true, minimap: true, tooltips: true, smooth: true }
+        Settings { wrap: true, syntax: true, minimap: true, tooltips: true, animations: true }
     }
 }
 
@@ -146,7 +146,8 @@ pub fn load_settings() -> Settings {
             "syntax" => s.syntax = on,
             "minimap" => s.minimap = on,
             "tooltips" => s.tooltips = on,
-            "smooth" => s.smooth = on,
+            // `smooth` — старое имя ключа, читаем для совместимости.
+            "animations" | "smooth" => s.animations = on,
             _ => {}
         }
     }
@@ -156,8 +157,8 @@ pub fn load_settings() -> Settings {
 pub fn save_settings(s: &Settings) {
     if let Some(dir) = appdata_dir() {
         let text = format!(
-            "wrap={}\nsyntax={}\nminimap={}\ntooltips={}\nsmooth={}\n",
-            s.wrap as u8, s.syntax as u8, s.minimap as u8, s.tooltips as u8, s.smooth as u8
+            "wrap={}\nsyntax={}\nminimap={}\ntooltips={}\nanimations={}\n",
+            s.wrap as u8, s.syntax as u8, s.minimap as u8, s.tooltips as u8, s.animations as u8
         );
         let _ = std::fs::write(dir.join("settings.txt"), text);
     }

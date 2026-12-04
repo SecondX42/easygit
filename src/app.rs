@@ -41,8 +41,8 @@ const CTX_SELECT_ALL: u32 = 4;
 const CTX_COMMIT_ID: u32 = 5;
 const CTX_COMMIT_MSG: u32 = 6;
 const CTX_FILE_PATH: u32 = 7;
-/// Пункт меню настроек: плавная прокрутка.
-const CTX_SET_SMOOTH: u32 = 24;
+/// Пункт меню настроек: анимации интерфейса.
+const CTX_SET_ANIMATIONS: u32 = 24;
 /// Пункт меню настроек (шестерёнка в шапке).
 const CTX_SET_DEFAULTS: u32 = 25;
 
@@ -372,8 +372,8 @@ pub struct App {
     minimap: bool,
     /// Показывать описания коммитов при длительном наведении (настройка).
     show_tooltips: bool,
-    /// Плавная анимация прокрутки колесом и клавишами (настройка).
-    smooth: bool,
+    /// Анимации интерфейса: плавная прокрутка и мигание каретки (настройка).
+    animations: bool,
     /// Горизонтальный сдвиг текста diff, логические px.
     diff_hscroll: i32,
     /// Ширина клетки моноширинного шрифта (для попадания мышью в символ).
@@ -501,7 +501,7 @@ impl App {
             syntax: settings.syntax,
             minimap: settings.minimap,
             show_tooltips: settings.tooltips,
-            smooth: settings.smooth,
+            animations: settings.animations,
             diff_hscroll: 0,
             diff_cw: 0,
             diff_content_w: 0,
@@ -884,7 +884,7 @@ impl App {
             syntax: self.syntax,
             minimap: self.minimap,
             tooltips: self.show_tooltips,
-            smooth: self.smooth,
+            animations: self.animations,
         }
     }
 
@@ -912,8 +912,10 @@ impl App {
         self.set_anim(on);
     }
 
-    /// Мигающая каретка в поле поиска: включается вместе с панелью.
+    /// Анимации интерфейса: плавная прокрутка и мигание каретки. При
+    /// выключении всё рисуется сразу, без таймеров.
     fn set_caret_timer(&mut self, on: bool) {
+        let on = on && self.animations;
         if self.caret_timer_on == on {
             return;
         }
@@ -1116,7 +1118,7 @@ impl App {
     }
 
     fn start_scroll_anim(&mut self) {
-        if !self.smooth {
+        if !self.animations {
             self.scroll = self.scroll_target;
             self.diff_scroll = self.diff_scroll_target;
             return;
@@ -3797,7 +3799,7 @@ impl App {
             return;
         }
         if id == TIMER_CARET {
-            if !self.find_open {
+            if !self.find_open || !self.animations {
                 self.set_caret_timer(false);
                 return;
             }
@@ -4166,14 +4168,14 @@ impl App {
                 let max = (self.diff_content_h() - g.diff_body.h as f32).max(0.0);
                 self.diff_scroll_target = (self.diff_scroll_target - step).clamp(0.0, max);
                 self.start_scroll_anim();
-                animated = self.smooth;
+                animated = self.animations;
                 panel = Some(g.diff_body);
             }
         } else if g.list.contains(x, y) || g.center.contains(x, y) {
             let max = self.max_scroll(g.list.h);
             self.scroll_target = (self.scroll_target - step).clamp(0.0, max);
             self.start_scroll_anim();
-            animated = self.smooth;
+            animated = self.animations;
             panel = Some(g.list);
         }
         if overlay {
@@ -4840,10 +4842,10 @@ impl App {
     fn open_settings_menu(&mut self, x: i32, y: i32) {
         let items = vec![
             MenuItem {
-                id: CTX_SET_SMOOTH,
+                id: CTX_SET_ANIMATIONS,
                 label: format!(
-                    "Плавная прокрутка: {}",
-                    if self.smooth { "вкл" } else { "выкл" }
+                    "Анимации интерфейса: {}",
+                    if self.animations { "вкл" } else { "выкл" }
                 ),
                 enabled: true,
             },
@@ -4911,11 +4913,17 @@ impl App {
                     copy_text(&path);
                 }
             }
-            CTX_SET_SMOOTH => {
-                self.smooth = !self.smooth;
-                if !self.smooth {
-                    // Выключили — сразу встаём в цель, без хвоста анимации.
+            CTX_SET_ANIMATIONS => {
+                self.animations = !self.animations;
+                if self.animations {
+                    if self.find_open {
+                        self.set_caret_timer(true);
+                    }
+                } else {
+                    // Выключили — встаём в цель без хвоста анимации, а каретка
+                    // перестаёт мигать и просто остаётся видимой.
                     self.stop_scroll_anim();
+                    self.set_caret_timer(false);
                 }
                 self.save_settings();
                 self.invalidate();
@@ -4926,7 +4934,13 @@ impl App {
                 self.syntax = d.syntax;
                 self.minimap = d.minimap;
                 self.show_tooltips = d.tooltips;
-                self.smooth = d.smooth;
+                self.animations = d.animations;
+                if !self.animations {
+                    self.stop_scroll_anim();
+                }
+                if self.find_open {
+                    self.set_caret_timer(self.animations);
+                }
                 self.diff_w = 0.0;
                 self.diff_hscroll = 0;
                 self.clear_tooltip();
