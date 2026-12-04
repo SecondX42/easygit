@@ -41,6 +41,8 @@ const CTX_SELECT_ALL: u32 = 4;
 const CTX_COMMIT_ID: u32 = 5;
 const CTX_COMMIT_MSG: u32 = 6;
 const CTX_FILE_PATH: u32 = 7;
+/// Пункт меню настроек: плавная прокрутка.
+const CTX_SET_SMOOTH: u32 = 24;
 /// Пункт меню настроек (шестерёнка в шапке).
 const CTX_SET_DEFAULTS: u32 = 25;
 
@@ -310,6 +312,20 @@ struct Geom {
     empty_open: Rect,
 }
 
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+}
+
+fn minimap_color(m: u8) -> u32 {
+    if m & 1 != 0 {
+        GREEN
+    } else if m & 2 != 0 {
+        RED
+    } else {
+        mix(ACCENT, PANEL_2, 0.5)
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 pub struct App {
@@ -356,6 +372,8 @@ pub struct App {
     minimap: bool,
     /// Показывать описания коммитов при длительном наведении (настройка).
     show_tooltips: bool,
+    /// Плавная анимация прокрутки колесом и клавишами (настройка).
+    smooth: bool,
     /// Горизонтальный сдвиг текста diff, логические px.
     diff_hscroll: i32,
     /// Ширина клетки моноширинного шрифта (для попадания мышью в символ).
@@ -366,6 +384,16 @@ pub struct App {
     diff_w: f32,
     diff_heights: Vec<i32>,
     diff_heights_w: i32,
+    /// Префиксные суммы высот: `diff_offsets[i]` — начало строки i в px.
+    diff_offsets: Vec<i32>,
+    /// Кеш полос миникарты: перестраивается при смене раскладки или высоты.
+    mini_marks: Vec<u8>,
+    mini_marks_rows: usize,
+    /// Готовая картинка миникарты (полосы), чтобы не рисовать сотни
+    /// однопиксельных прямоугольников каждый кадр.
+    mini_bmp: *mut c_void,
+    mini_bmp_w: i32,
+    mini_pixels: Vec<u8>,
     /// Раскладка подсвеченных фрагментов: плоский список + диапазоны по строкам.
     diff_runs: Vec<DiffRun>,
     diff_line_runs: Vec<(u32, u32)>,
@@ -473,12 +501,19 @@ impl App {
             syntax: settings.syntax,
             minimap: settings.minimap,
             show_tooltips: settings.tooltips,
+            smooth: settings.smooth,
             diff_hscroll: 0,
             diff_cw: 0,
             diff_content_w: 0,
             diff_w: 0.0,
             diff_heights: Vec::new(),
             diff_heights_w: 0,
+            diff_offsets: Vec::new(),
+            mini_marks: Vec::new(),
+            mini_marks_rows: 0,
+            mini_bmp: std::ptr::null_mut(),
+            mini_bmp_w: 0,
+            mini_pixels: Vec::new(),
             diff_runs: Vec::new(),
             diff_line_runs: Vec::new(),
             diff_layout_gen: 0,
@@ -591,6 +626,17 @@ impl App {
     fn invalidate(&self) {
         unsafe {
             InvalidateRect(self.hwnd, std::ptr::null(), 0);
+        }
+    }
+
+    /// Перерисовать только прямоугольник — используется анимацией прокрутки.
+    fn invalidate_rect(&self, r: Rect) {
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        let rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+        unsafe {
+            InvalidateRect(self.hwnd, &rc, 0);
         }
     }
 
@@ -729,6 +775,8 @@ impl App {
         self.diff_content_w = 0;
         self.diff_jump = false;
         self.diff_heights.clear();
+        self.diff_offsets.clear();
+        self.clear_minimap_cache();
         self.diff_heights_w = 0;
         self.diff_runs.clear();
         self.diff_line_runs.clear();
@@ -748,6 +796,8 @@ impl App {
     fn apply_diff(&mut self, res: Result<git::Diff, String>) {
         self.diff_loading = false;
         self.diff_heights.clear();
+        self.diff_offsets.clear();
+        self.clear_minimap_cache();
         self.diff_heights_w = 0;
         self.diff_content_w = 0;
         self.diff_runs.clear();
@@ -806,6 +856,8 @@ impl App {
         self.diff_content_w = 0;
         self.diff_jump = false;
         self.diff_heights.clear();
+        self.diff_offsets.clear();
+        self.clear_minimap_cache();
         self.diff_heights_w = 0;
         self.diff_runs.clear();
         self.diff_line_runs.clear();
@@ -832,6 +884,7 @@ impl App {
             syntax: self.syntax,
             minimap: self.minimap,
             tooltips: self.show_tooltips,
+            smooth: self.smooth,
         }
     }
 
@@ -1019,6 +1072,7 @@ impl App {
     /// Плавно подвести текущую прокрутку к цели. Вызывается таймером, пока
     /// позиции не совпадут, — колесо и клавиши только двигают цель.
     fn animate_scroll(&mut self) {
+        let before = (self.scroll.round() as i32, self.diff_scroll.round() as i32);
         let ds = self.scroll_target - self.scroll;
         let dd = self.diff_scroll_target - self.diff_scroll;
         let mut moving = false;
@@ -1039,10 +1093,34 @@ impl App {
                 KillTimer(self.hwnd, TIMER_SCROLL);
             }
         }
-        self.invalidate();
+        // На экране позиции округляются до пикселя: если сдвиг ещё не дал
+        // нового пикселя, кадр рисовать незачем. Перерисовываем только ту
+        // панель, которая сдвинулась, — вторая остаётся как была.
+        let after = (self.scroll.round() as i32, self.diff_scroll.round() as i32);
+        if after != before || !moving {
+            let g = self.geom();
+            let list_moved = after.0 != before.0;
+            let diff_moved = after.1 != before.1;
+            // Подсказка и меню рисуются поверх панелей — частичный кадр
+            // затёр бы их, поэтому в этом случае перерисовываем всё окно.
+            if self.tooltip.is_some() || self.menu.is_some() {
+                self.invalidate();
+            } else if list_moved && diff_moved {
+                self.invalidate();
+            } else if list_moved {
+                self.invalidate_rect(g.list);
+            } else if diff_moved {
+                self.invalidate_rect(g.diff_body);
+            }
+        }
     }
 
     fn start_scroll_anim(&mut self) {
+        if !self.smooth {
+            self.scroll = self.scroll_target;
+            self.diff_scroll = self.diff_scroll_target;
+            return;
+        }
         if (self.scroll - self.scroll_target).abs() > SCROLL_SNAP
             || (self.diff_scroll - self.diff_scroll_target).abs() > SCROLL_SNAP
         {
@@ -1224,7 +1302,17 @@ impl App {
     }
 
     fn diff_content_h(&self) -> f32 {
-        self.diff_heights.iter().map(|&h| h as f32).sum::<f32>() + self.s(8.0) as f32
+        self.diff_offsets.last().copied().unwrap_or(0) as f32 + self.s(8.0) as f32
+    }
+
+    /// Строка diff, в которую попадает вертикальная координата содержимого.
+    fn diff_line_at(&self, y: f32) -> usize {
+        let n = self.diff_heights.len();
+        if n == 0 {
+            return 0;
+        }
+        let idx = self.diff_offsets.partition_point(|&o| (o as f32) <= y);
+        idx.saturating_sub(1).min(n - 1)
     }
 
     /// Ширина текстовой области diff (без номеров, миникарты и скроллбара).
@@ -1564,12 +1652,37 @@ impl App {
             if hdc.is_null() {
                 return;
             }
+            let had_buffer = !self.bb_bmp.is_null()
+                && self.bb_w == self.cw
+                && self.bb_h == self.ch;
             self.ensure_backbuffer(hdc);
             if !self.bb_dc.is_null() {
+                // При анимации прокрутки перерисовывается только её панель:
+                // остальное в буфере уже актуально. Новый буфер требует
+                // полной отрисовки, иначе на нём останутся чёрные области.
+                let mut dirty = Rect::new(
+                    ps.rcPaint.left,
+                    ps.rcPaint.top,
+                    ps.rcPaint.right - ps.rcPaint.left,
+                    ps.rcPaint.bottom - ps.rcPaint.top,
+                );
+                if !had_buffer {
+                    dirty = Rect::new(0, 0, self.cw, self.ch);
+                }
                 let mut p = Painter::new(self.bb_dc, self.fonts.ui);
-                self.draw(&mut p);
+                self.draw(&mut p, dirty);
                 p.finish();
-                BitBlt(hdc, 0, 0, self.cw, self.ch, self.bb_dc, 0, 0, SRCCOPY);
+                BitBlt(
+                    hdc,
+                    dirty.x,
+                    dirty.y,
+                    dirty.w,
+                    dirty.h,
+                    self.bb_dc,
+                    dirty.x,
+                    dirty.y,
+                    SRCCOPY,
+                );
             }
             EndPaint(self.hwnd, &ps);
         }
@@ -1614,9 +1727,16 @@ impl App {
         }
     }
 
-    fn draw(&mut self, p: &mut Painter) {
+    fn draw(&mut self, p: &mut Painter, dirty: Rect) {
         let g = self.geom();
-        p.fill(Rect::new(0, 0, self.cw, self.ch), BG);
+        let full = dirty.x <= 0
+            && dirty.y <= 0
+            && dirty.right() >= self.cw
+            && dirty.bottom() >= self.ch;
+        p.fill(
+            if full { Rect::new(0, 0, self.cw, self.ch) } else { dirty },
+            BG,
+        );
 
         if self.repo.is_none() {
             self.draw_header(p, &g);
@@ -1626,13 +1746,28 @@ impl App {
             return;
         }
 
-        self.draw_center(p, &g);
-        self.draw_diff(p, &g);
-        self.draw_header(p, &g);
-        self.draw_footer(p, &g);
-        self.draw_splitters(p, &g);
-        self.draw_tooltip(p);
-        self.draw_menu(p);
+        // При частичной перерисовке (анимация прокрутки) трогаем только ту
+        // панель, которая действительно сдвинулась, — это заметно дешевле,
+        // особенно когда открыт большой diff.
+        if overlaps(dirty, g.center) {
+            self.draw_center(p, &g);
+        }
+        if overlaps(dirty, g.diff) {
+            self.draw_diff(p, &g);
+        }
+        if overlaps(dirty, g.header) {
+            self.draw_header(p, &g);
+        }
+        if overlaps(dirty, g.footer) {
+            self.draw_footer(p, &g);
+        }
+        if overlaps(dirty, g.split_diff) {
+            self.draw_splitters(p, &g);
+        }
+        if full {
+            self.draw_tooltip(p);
+            self.draw_menu(p);
+        }
     }
 
     fn draw_header(&self, p: &mut Painter, g: &Geom) {
@@ -2389,6 +2524,8 @@ impl App {
             return;
         }
         self.diff_heights.clear();
+        self.diff_offsets.clear();
+        self.clear_minimap_cache();
         self.diff_content_w = 0;
         self.diff_heights_w = text_w;
         self.diff_runs.clear();
@@ -2461,6 +2598,14 @@ impl App {
         }
 
         self.diff_heights = heights;
+        let mut total = 0i32;
+        let mut offsets = Vec::with_capacity(self.diff_heights.len() + 1);
+        offsets.push(0);
+        for &h in &self.diff_heights {
+            total = total.saturating_add(h);
+            offsets.push(total);
+        }
+        self.diff_offsets = offsets;
         self.diff_line_runs = line_runs;
         self.diff_runs = runs;
     }
@@ -2947,24 +3092,57 @@ impl App {
 
         let Some(d) = &self.diff else { return };
         let saved = p.clip(body);
-        let mut y = body.y + self.s(4.0) - self.diff_scroll.round() as i32;
+        // Начинаем с первой видимой строки, а не с нулевой: иначе прокрутка
+        // большого файла каждый кадр пробегала бы весь массив высот.
+        let first = self.diff_line_at(self.diff_scroll);
+        let base = self.diff_offsets.get(first).copied().unwrap_or(0);
+        let base_y = body.y + self.s(4.0) - self.diff_scroll.round() as i32;
+        let mut y = base_y + base;
+        // Фон добавленных/удалённых строк — отдельным проходом, соседние
+        // строки одного типа сливаем в один прямоугольник. Иначе каждая
+        // строка требовала бы отдельного GDI+-вызова с переключением на текст.
+        let mut bi = first;
+        while bi < d.lines.len() {
+            let kind = d.lines[bi].kind;
+            let bg = match kind {
+                DiffKind::Add => Some(tint(GREEN, PANEL_2, 0.09)),
+                DiffKind::Del => Some(tint(RED, PANEL_2, 0.09)),
+                DiffKind::Hunk => Some(tint(ACCENT, PANEL_2, 0.10)),
+                _ => None,
+            };
+            let Some(bg) = bg else {
+                bi += 1;
+                continue;
+            };
+            let mut bj = bi + 1;
+            while bj < d.lines.len() && d.lines[bj].kind == kind {
+                bj += 1;
+            }
+            let top = base_y + self.diff_offsets.get(bi).copied().unwrap_or(0);
+            if top > body.bottom() {
+                break;
+            }
+            let bottom = base_y + self.diff_offsets.get(bj).copied().unwrap_or(0);
+            if bottom >= body.y {
+                p.fill(Rect::new(body.x, top, body.w, (bottom - top).max(0)), bg);
+            }
+            bi = bj;
+        }
         let num_w = self.s(30.0);
         let first_h = self.s(16.0);
         let cw = (p.measure("0000000000", self.fonts.mono_small) / 10).max(1);
-        for (i, line) in d.lines.iter().enumerate() {
+        for i in first..d.lines.len() {
+            let line = &d.lines[i];
             let h = self.diff_heights.get(i).copied().unwrap_or(first_h);
             let rr = Rect::new(body.x, y, body.w, h);
             if rr.bottom() >= body.y && rr.y <= body.bottom() {
-                let (fg, bg) = match line.kind {
-                    DiffKind::Add => (GREEN, Some(tint(GREEN, PANEL_2, 0.09))),
-                    DiffKind::Del => (RED, Some(tint(RED, PANEL_2, 0.09))),
-                    DiffKind::Hunk => (ACCENT, Some(tint(ACCENT, PANEL_2, 0.10))),
-                    DiffKind::Ctx => (TEXT_DIM, None),
-                    DiffKind::Meta => (TEXT_FAINT, None),
+                let fg = match line.kind {
+                    DiffKind::Add => GREEN,
+                    DiffKind::Del => RED,
+                    DiffKind::Hunk => ACCENT,
+                    DiffKind::Ctx => TEXT_DIM,
+                    DiffKind::Meta => TEXT_FAINT,
                 };
-                if let Some(bg) = bg {
-                    p.fill(Rect::new(body.x, rr.y, body.w, rr.h), bg);
-                }
                 let (rs, rn) = self.diff_line_runs.get(i).copied().unwrap_or((0, 0));
                 let runs = &self.diff_runs[rs as usize..(rs + rn) as usize];
                 // Выделение — только по выбранным символам, поверх фона строки.
@@ -3332,48 +3510,119 @@ impl App {
         }
     }
 
-    /// Узкая полоса справа: весь файл сверху вниз, правки — цветными штрихами,
-    /// текущее окно просмотра — рамкой. Клик/перетаскивание перематывают diff.
-    fn draw_minimap(&self, p: &mut Painter, mm: Rect, body: Rect, content: f32) {
-        let Some(d) = &self.diff else { return };
-        p.round(mm, self.s(3.0) as f32, mix(SCROLL_THUMB, PANEL_2, 0.35));
-
-        let rows = mm.h.max(1) as usize;
-        let mut marks = vec![0u8; rows];
-        let mut y = 0.0f32;
-        for (i, line) in d.lines.iter().enumerate() {
-            let h = self.diff_heights.get(i).copied().unwrap_or(0) as f32;
-            let flag = match line.kind {
-                DiffKind::Add => 1u8,
-                DiffKind::Del => 2u8,
-                DiffKind::Hunk => 4u8,
-                _ => 0u8,
-            };
-            if flag != 0 && content > 0.0 && h > 0.0 {
-                let r0 = ((y / content) * rows as f32).floor() as i32;
-                let r1 = (((y + h) / content) * rows as f32).ceil() as i32;
-                let r0 = r0.clamp(0, rows as i32 - 1) as usize;
-                let r1 = r1.clamp(r0 as i32 + 1, rows as i32) as usize;
-                for m in marks.iter_mut().take(r1).skip(r0) {
-                    *m |= flag;
-                }
+    /// Освободить GDI+ Bitmap миникарты и её буфер.
+    fn dispose_minimap_bmp(&mut self) {
+        if !self.mini_bmp.is_null() {
+            unsafe {
+                GdipDisposeImage(self.mini_bmp);
             }
-            y += h;
+            self.mini_bmp = std::ptr::null_mut();
         }
+        self.mini_bmp_w = 0;
+        self.mini_pixels.clear();
+    }
 
-        let inner = (mm.w - self.s(4.0)).max(1);
-        for (r, &m) in marks.iter().enumerate() {
+    fn clear_minimap_cache(&mut self) {
+        self.dispose_minimap_bmp();
+        self.mini_marks.clear();
+        self.mini_marks_rows = 0;
+    }
+
+    /// Собрать картинку полос миникарты по флагам `mini_marks`.
+    fn build_minimap_bitmap(&mut self, w: i32) {
+        self.dispose_minimap_bmp();
+        let rows = self.mini_marks_rows;
+        if w <= 0 || rows == 0 || self.mini_marks.len() != rows {
+            return;
+        }
+        let stride = w as usize * 4;
+        let mut px = vec![0u8; stride * rows];
+        for (r, &m) in self.mini_marks.iter().enumerate() {
             if m == 0 {
                 continue;
             }
-            let c = if m & 1 != 0 {
-                GREEN
-            } else if m & 2 != 0 {
-                RED
-            } else {
-                mix(ACCENT, PANEL_2, 0.5)
-            };
-            p.fill(Rect::new(mm.x + self.s(2.0), mm.y + r as i32, inner, 1), c);
+            let c = minimap_color(m);
+            let b = (c & 0xFF) as u8;
+            let g = ((c >> 8) & 0xFF) as u8;
+            let rr = ((c >> 16) & 0xFF) as u8;
+            let a = ((c >> 24) & 0xFF) as u8;
+            let off = r * stride;
+            for x in 0..w as usize {
+                let q = off + x * 4;
+                px[q] = b;
+                px[q + 1] = g;
+                px[q + 2] = rr;
+                px[q + 3] = a;
+            }
+        }
+        let mut bmp: *mut c_void = std::ptr::null_mut();
+        let st = unsafe {
+            GdipCreateBitmapFromScan0(
+                w,
+                rows as i32,
+                stride as i32,
+                PIXELFORMAT_32BPP_ARGB,
+                px.as_mut_ptr(),
+                &mut bmp,
+            )
+        };
+        if st != 0 || bmp.is_null() {
+            return;
+        }
+        self.mini_bmp = bmp;
+        self.mini_bmp_w = w;
+        self.mini_pixels = px;
+    }
+
+    /// Узкая полоса справа: весь файл сверху вниз, правки — цветными штрихами,
+    /// текущее окно просмотра — рамкой. Клик/перетаскивание перематывают diff.
+    fn draw_minimap(&mut self, p: &mut Painter, mm: Rect, body: Rect, content: f32) {
+        if self.diff.is_none() {
+            return;
+        }
+        p.round(mm, self.s(3.0) as f32, mix(SCROLL_THUMB, PANEL_2, 0.35));
+
+        let rows = mm.h.max(1) as usize;
+        // Полосы зависят только от раскладки и высоты панели, поэтому
+        // пересобираем их не каждый кадр: иначе прокрутка большого файла
+        // каждый раз пробегала бы все строки.
+        if self.mini_marks_rows != rows || self.mini_marks.len() != rows {
+            let mut marks = vec![0u8; rows];
+            if let Some(d) = &self.diff {
+                for (i, line) in d.lines.iter().enumerate() {
+                    let h = self.diff_heights.get(i).copied().unwrap_or(0) as f32;
+                    let flag = match line.kind {
+                        DiffKind::Add => 1u8,
+                        DiffKind::Del => 2u8,
+                        DiffKind::Hunk => 4u8,
+                        _ => 0u8,
+                    };
+                    if flag != 0 && content > 0.0 && h > 0.0 {
+                        let y = self.diff_offsets.get(i).copied().unwrap_or(0) as f32;
+                        let r0 = ((y / content) * rows as f32).floor() as i32;
+                        let r1 = (((y + h) / content) * rows as f32).ceil() as i32;
+                        let r0 = r0.clamp(0, rows as i32 - 1) as usize;
+                        let r1 = r1.clamp(r0 as i32 + 1, rows as i32) as usize;
+                        for m in marks.iter_mut().take(r1).skip(r0) {
+                            *m |= flag;
+                        }
+                    }
+                }
+            }
+            self.mini_marks = marks;
+            self.mini_marks_rows = rows;
+            // Раскладка изменилась — старую картинку полос выбрасываем.
+            self.dispose_minimap_bmp();
+        }
+
+        let inner = (mm.w - self.s(4.0)).max(1);
+        // Сами полосы — в маленьком GDI+ Bitmap: одна отрисовка вместо
+        // сотен однопиксельных прямоугольников на каждом кадре.
+        if self.mini_bmp.is_null() || self.mini_bmp_w != inner {
+            self.build_minimap_bitmap(inner);
+        }
+        if !self.mini_bmp.is_null() {
+            p.image(Rect::new(mm.x + self.s(2.0), mm.y, inner, rows as i32), self.mini_bmp);
         }
 
         let vh = ((body.h as f32 / content) * mm.h as f32)
@@ -3897,9 +4146,14 @@ impl App {
     }
 
     pub fn on_wheel(&mut self, x: i32, y: i32, delta: i32, shift: bool) {
+        // Подсказка или меню могли висеть поверх панели: тогда перерисовываем
+        // всё окно, иначе хватит области, которая прокрутилась.
+        let overlay = self.tooltip.is_some() || self.menu.is_some();
         self.clear_tooltip();
         let g = self.geom();
         let step = self.row_h() * 3.0 * (delta as f32 / 120.0);
+        let mut panel: Option<Rect> = None;
+        let mut animated = false;
         if g.diff.h > 0 && g.diff.contains(x, y) {
             if shift && !self.wrap && self.diff_img.is_none() {
                 // Shift+колесо — горизонтальная прокрутка примерно на 3 символа.
@@ -3907,21 +4161,33 @@ impl App {
                 let dx = delta * 3 * cw / 120;
                 let max = self.diff_hscroll_max(g.diff_body);
                 self.diff_hscroll = (self.diff_hscroll - dx).clamp(0, max);
+                panel = Some(g.diff_body);
             } else {
                 let max = (self.diff_content_h() - g.diff_body.h as f32).max(0.0);
                 self.diff_scroll_target = (self.diff_scroll_target - step).clamp(0.0, max);
                 self.start_scroll_anim();
+                animated = self.smooth;
+                panel = Some(g.diff_body);
             }
         } else if g.list.contains(x, y) || g.center.contains(x, y) {
             let max = self.max_scroll(g.list.h);
             self.scroll_target = (self.scroll_target - step).clamp(0.0, max);
             self.start_scroll_anim();
+            animated = self.smooth;
+            panel = Some(g.list);
         }
-        self.invalidate();
+        if overlay {
+            self.invalidate();
+        } else if !animated {
+            if let Some(r) = panel {
+                self.invalidate_rect(r);
+            }
+        }
     }
 
     /// Наклон колеса (WM_MOUSEHWHEEL) листает diff по горизонтали.
     pub fn on_hwheel(&mut self, x: i32, y: i32, delta: i32) {
+        let overlay = self.tooltip.is_some() || self.menu.is_some();
         self.clear_tooltip();
         let g = self.geom();
         if g.diff.h <= 0 || !g.diff.contains(x, y) {
@@ -3934,7 +4200,11 @@ impl App {
         let dx = delta * 3 * cw / 120;
         let max = self.diff_hscroll_max(g.diff_body);
         self.diff_hscroll = (self.diff_hscroll + dx).clamp(0, max);
-        self.invalidate();
+        if overlay {
+            self.invalidate();
+        } else {
+            self.invalidate_rect(g.diff_body);
+        }
     }
 
     /// Ctrl+C: выделенный фрагмент текста, иначе путь файла.
@@ -4102,10 +4372,7 @@ impl App {
         if body.h <= 0 {
             return;
         }
-        let mut off = 0.0f32;
-        for &h in &self.diff_heights[..line] {
-            off += h as f32;
-        }
+        let off = self.diff_offsets.get(line).copied().unwrap_or(0) as f32;
         let h = self.diff_heights[line] as f32;
         let maxs = (self.diff_content_h() - body.h as f32).max(0.0);
         self.diff_scroll_target = (off + h * 0.5 - body.h as f32 * 0.5).clamp(0.0, maxs);
@@ -4567,14 +4834,26 @@ impl App {
         true
     }
 
-    /// Меню настроек у шестерёнки. Пока в нём только сброс к значениям
-    /// по умолчанию; отдельные переключатели живут в шапке diff.
+    /// Меню настроек у шестерёнки: плавная прокрутка и сброс к значениям
+    /// по умолчанию. Отдельные переключатели (перенос, подсветка, миникарта)
+    /// живут в шапке diff или только в `settings.txt`.
     fn open_settings_menu(&mut self, x: i32, y: i32) {
-        let items = vec![MenuItem {
-            id: CTX_SET_DEFAULTS,
-            label: "Настройки по умолчанию".into(),
-            enabled: true,
-        }];
+        let items = vec![
+            MenuItem {
+                id: CTX_SET_SMOOTH,
+                label: format!(
+                    "Плавная прокрутка: {}",
+                    if self.smooth { "вкл" } else { "выкл" }
+                ),
+                enabled: true,
+            },
+            MenuItem { id: 0, label: String::new(), enabled: false },
+            MenuItem {
+                id: CTX_SET_DEFAULTS,
+                label: "Настройки по умолчанию".into(),
+                enabled: true,
+            },
+        ];
         self.menu = Some(MenuState {
             x,
             y,
@@ -4632,12 +4911,22 @@ impl App {
                     copy_text(&path);
                 }
             }
+            CTX_SET_SMOOTH => {
+                self.smooth = !self.smooth;
+                if !self.smooth {
+                    // Выключили — сразу встаём в цель, без хвоста анимации.
+                    self.stop_scroll_anim();
+                }
+                self.save_settings();
+                self.invalidate();
+            }
             CTX_SET_DEFAULTS => {
                 let d = util::Settings::default();
                 self.wrap = d.wrap;
                 self.syntax = d.syntax;
                 self.minimap = d.minimap;
                 self.show_tooltips = d.tooltips;
+                self.smooth = d.smooth;
                 self.diff_w = 0.0;
                 self.diff_hscroll = 0;
                 self.clear_tooltip();

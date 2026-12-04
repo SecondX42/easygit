@@ -48,6 +48,10 @@ pub struct Painter {
     /// после создания Graphics, поэтому запоминаем его и применяем к каждому
     /// новому Graphics в `g()`.
     clip_rect: Option<Rect>,
+    /// Выбранные в DC шрифт и цвет: GDI-вызовы дорогие, поэтому не повторяем
+    /// их, когда значение не меняется (в diff это почти каждый вызов текста).
+    cur_font: Option<HFONT>,
+    cur_color: Option<u32>,
 }
 
 impl Painter {
@@ -56,7 +60,31 @@ impl Painter {
             SetBkMode(hdc, TRANSPARENT);
             SelectObject(hdc, HGDIOBJ(font.0));
         }
-        Painter { hdc, g: std::ptr::null_mut(), clip_rect: None }
+        Painter {
+            hdc,
+            g: std::ptr::null_mut(),
+            clip_rect: None,
+            cur_font: Some(font),
+            cur_color: None,
+        }
+    }
+
+    fn use_font(&mut self, font: HFONT) {
+        if self.cur_font != Some(font) {
+            unsafe {
+                SelectObject(self.hdc, HGDIOBJ(font.0));
+            }
+            self.cur_font = Some(font);
+        }
+    }
+
+    fn use_color(&mut self, argb: u32) {
+        if self.cur_color != Some(argb) {
+            unsafe {
+                SetTextColor(self.hdc, cref(argb));
+            }
+            self.cur_color = Some(argb);
+        }
     }
 
     fn g(&mut self) -> *mut c_void {
@@ -215,8 +243,8 @@ impl Painter {
         }
         let len = if s.is_empty() { 0 } else { wide.len() as i32 };
         unsafe {
-            SelectObject(self.hdc, HGDIOBJ(font.0));
-            SetTextColor(self.hdc, cref(argb));
+            self.use_font(font);
+            self.use_color(argb);
             let mut rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
             DrawTextW(self.hdc, wide.as_ptr(), len, &mut rc, flags)
         }
@@ -240,8 +268,8 @@ impl Painter {
         self.to_gdi();
         let wide: Vec<u16> = s.encode_utf16().collect();
         unsafe {
-            SelectObject(self.hdc, HGDIOBJ(font.0));
-            SetTextColor(self.hdc, cref(argb));
+            self.use_font(font);
+            self.use_color(argb);
             let mut rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
             DrawTextW(
                 self.hdc,
@@ -261,7 +289,7 @@ impl Painter {
             return 0;
         }
         unsafe {
-            SelectObject(self.hdc, HGDIOBJ(font.0));
+            self.use_font(font);
             let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             DrawTextW(
                 self.hdc,
@@ -281,7 +309,7 @@ impl Painter {
             return 0;
         }
         unsafe {
-            SelectObject(self.hdc, HGDIOBJ(font.0));
+            self.use_font(font);
             let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             DrawTextW(
                 self.hdc,
@@ -302,7 +330,7 @@ impl Painter {
             return 0;
         }
         unsafe {
-            SelectObject(self.hdc, HGDIOBJ(font.0));
+            self.use_font(font);
             let mut rc = RECT { left: 0, top: 0, right: width, bottom: 0 };
             DrawTextW(
                 self.hdc,
@@ -333,6 +361,9 @@ impl Painter {
         unsafe {
             RestoreDC(self.hdc, saved);
         }
+        // RestoreDC вернул шрифт и цвет, которые были до SaveDC.
+        self.cur_font = None;
+        self.cur_color = None;
     }
 
     pub fn finish(&mut self) {
