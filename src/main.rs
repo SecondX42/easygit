@@ -162,9 +162,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRE
             WM_MOUSEWHEEL => {
                 if let Some(a) = get_app(hwnd) {
                     let delta = hi_word(wp as LPARAM);
+                    let shift = (wp & MK_SHIFT) != 0;
                     let mut pt = POINT { x: lo_word(lp), y: hi_word(lp) };
                     ScreenToClient(hwnd, &mut pt);
-                    a.on_wheel(pt.x, pt.y, delta);
+                    a.on_wheel(pt.x, pt.y, delta, shift);
                 }
                 0
             }

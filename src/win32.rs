@@ -254,6 +254,9 @@ pub const VK_NEXT: usize = 0x22;
 pub const VK_F5: usize = 0x74;
 pub const VK_ESCAPE: usize = 0x1B;
 
+// ---- Состояние клавиш в WM_MOUSEWHEEL ----
+pub const MK_SHIFT: usize = 0x0004;
+
 // ---- Курсоры ----
 pub const IDC_ARROW: usize = 32512;
 pub const IDC_HAND: usize = 32649;

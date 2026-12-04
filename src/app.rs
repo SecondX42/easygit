@@ -64,9 +64,11 @@ enum Hover {
     BtnMax,
     BtnClose,
     BtnDiffClose,
+    BtnDiffWrap,
     SplitDiff,
     ThumbMain,
     ThumbDiff,
+    ThumbDiffH,
     MiniDiff,
     EmptyOpen,
 }
@@ -76,6 +78,7 @@ enum Drag {
     SplitDiff,
     ThumbMain { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDiff { grab_y: i32, scroll0: f32, thumb_h: i32 },
+    ThumbDiffH { grab_x: i32, scroll0: i32, thumb_w: i32 },
     MiniDiff,
 }
 
@@ -236,6 +239,7 @@ struct Geom {
     diff_body: Rect,
     split_diff: Rect,
     btn_diff_close: Rect,
+    btn_diff_wrap: Rect,
     btn_open: Rect,
     btn_refresh: Rect,
     btn_min: Rect,
@@ -278,6 +282,12 @@ pub struct App {
     diff_path: Option<String>,
     diff_loading: bool,
     diff_scroll: f32,
+    /// Перенос длинных строк в diff. false — горизонтальная прокрутка.
+    wrap: bool,
+    /// Горизонтальный сдвиг текста diff, логические px.
+    diff_hscroll: i32,
+    /// Ширина самой длинной строки diff (px) для границы прокрутки.
+    diff_content_w: i32,
     /// 0 — ширина по умолчанию (доля окна), иначе — выбранная пользователем.
     diff_w: f32,
     diff_heights: Vec<i32>,
@@ -287,6 +297,8 @@ pub struct App {
     diff_line_runs: Vec<(u32, u32)>,
     diff_layout_gen: u64,
     diff_layout_dpi: u32,
+    /// Режим переноса, для которого посчитана текущая раскладка.
+    diff_layout_wrap: bool,
     /// Изменённые фрагменты внутри пар удалённая/добавленная строка.
     diff_marks: Vec<(u32, u32)>,
     diff_mark_lines: Vec<(u32, u32)>,
@@ -354,6 +366,9 @@ impl App {
             diff_path: None,
             diff_loading: false,
             diff_scroll: 0.0,
+            wrap: true,
+            diff_hscroll: 0,
+            diff_content_w: 0,
             diff_w: 0.0,
             diff_heights: Vec::new(),
             diff_heights_w: 0,
@@ -361,6 +376,7 @@ impl App {
             diff_line_runs: Vec::new(),
             diff_layout_gen: 0,
             diff_layout_dpi: 0,
+            diff_layout_wrap: true,
             diff_marks: Vec::new(),
             diff_mark_lines: Vec::new(),
             diff_gen: 0,
@@ -585,6 +601,8 @@ impl App {
         self.diff_error = None;
         self.diff_loading = true;
         self.diff_scroll = 0.0;
+        self.diff_hscroll = 0;
+        self.diff_content_w = 0;
         self.diff_jump = false;
         self.diff_heights.clear();
         self.diff_heights_w = 0;
@@ -604,6 +622,7 @@ impl App {
         self.diff_loading = false;
         self.diff_heights.clear();
         self.diff_heights_w = 0;
+        self.diff_content_w = 0;
         self.diff_runs.clear();
         self.diff_line_runs.clear();
         self.diff_marks.clear();
@@ -625,6 +644,7 @@ impl App {
         }
         self.sync_anim();
         self.diff_scroll = 0.0;
+        self.diff_hscroll = 0;
         self.diff_jump = self.diff_img.is_none() && self.diff.is_some();
         self.invalidate();
     }
@@ -647,6 +667,8 @@ impl App {
         self.diff_path = None;
         self.diff_loading = false;
         self.diff_scroll = 0.0;
+        self.diff_hscroll = 0;
+        self.diff_content_w = 0;
         self.diff_jump = false;
         self.diff_heights.clear();
         self.diff_heights_w = 0;
@@ -655,6 +677,16 @@ impl App {
         self.diff_marks.clear();
         self.diff_mark_lines.clear();
         self.diff_gen += 1;
+        self.invalidate();
+    }
+
+    /// Переключить перенос строк в diff. Картинки режим не используют.
+    fn toggle_diff_wrap(&mut self) {
+        if self.diff_img.is_some() {
+            return;
+        }
+        self.wrap = !self.wrap;
+        self.diff_hscroll = 0;
         self.invalidate();
     }
 
@@ -902,6 +934,12 @@ impl App {
             self.s(26.0),
             self.s(20.0),
         );
+        let btn_diff_wrap = Rect::new(
+            btn_diff_close.x - self.s(28.0),
+            btn_diff_close.y,
+            self.s(26.0),
+            self.s(20.0),
+        );
 
         let empty_open = Rect::new(
             self.cw / 2 - self.s(80.0),
@@ -921,6 +959,7 @@ impl App {
             diff_body,
             split_diff,
             btn_diff_close,
+            btn_diff_wrap,
             btn_open,
             btn_refresh,
             btn_min,
@@ -932,6 +971,61 @@ impl App {
 
     fn diff_content_h(&self) -> f32 {
         self.diff_heights.iter().map(|&h| h as f32).sum::<f32>() + self.s(8.0) as f32
+    }
+
+    /// Ширина текстовой области diff (без номеров, миникарты и скроллбара).
+    fn diff_text_w(&self, body: Rect) -> i32 {
+        let text_x = body.x + self.s(82.0);
+        let reserve = self.diff.is_some() && body.h >= self.s(80.0);
+        (body.right() - if reserve { self.s(34.0) } else { self.s(18.0) } - text_x).max(0)
+    }
+
+    /// Насколько текст шире области — предел горизонтальной прокрутки.
+    /// Значение в логических px, как и сам сдвиг.
+    fn diff_hscroll_max(&self, body: Rect) -> i32 {
+        if self.wrap || self.diff_img.is_some() {
+            return 0;
+        }
+        let phys = (self.diff_content_w - self.diff_text_w(body)).max(0);
+        (phys as f32 / self.scale).round() as i32
+    }
+
+    /// Тонкий горизонтальный скроллбар у нижнего края diff_body.
+    fn hscrollbar(&self, body: Rect) -> Option<(Rect, Rect)> {
+        let max = self.diff_hscroll_max(body);
+        if max <= 0 || body.h < self.s(40.0) {
+            return None;
+        }
+        let left = body.x + self.s(82.0);
+        let track = Rect::new(
+            left,
+            body.bottom() - self.s(7.0),
+            (body.right() - self.s(24.0) - left).max(0),
+            self.s(4.0),
+        );
+        if track.w < self.s(30.0) {
+            return None;
+        }
+        let view = (self.diff_text_w(body) as f32 / self.scale).round().max(1.0) as i32;
+        let ratio = view as f32 / (view + max) as f32;
+        let tw = (track.w as f32 * ratio)
+            .max(self.s(24.0) as f32)
+            .min(track.w as f32) as i32;
+        let range = (track.w - tw).max(1) as f32;
+        let pos = (self.diff_hscroll as f32 / max as f32).clamp(0.0, 1.0);
+        let tx = track.x + (range * pos).round() as i32;
+        Some((track, Rect::new(tx, track.y, tw, track.h)))
+    }
+
+    fn hscroll_to(&mut self, x: i32, body: Rect) {
+        let max = self.diff_hscroll_max(body);
+        if max <= 0 {
+            return;
+        }
+        let Some((track, thumb)) = self.hscrollbar(body) else { return };
+        let range = (track.w - thumb.w).max(1) as f32;
+        let ratio = ((x - track.x) as f32 - thumb.w as f32 / 2.0) / range;
+        self.diff_hscroll = (ratio.clamp(0.0, 1.0) * max as f32).round() as i32;
     }
 
     fn scrollbar(&self, area: Rect, content: f32, scroll: f32) -> Option<(Rect, Rect)> {
@@ -1006,7 +1100,21 @@ impl App {
             if self.diff_path.is_some() && g.btn_diff_close.contains(x, y) {
                 return Hover::BtnDiffClose;
             }
+            if self.diff_path.is_some() && g.btn_diff_wrap.contains(x, y) {
+                return Hover::BtnDiffWrap;
+            }
             if g.diff.contains(x, y) {
+                if let Some((track, _)) = self.hscrollbar(g.diff_body) {
+                    let zone = Rect::new(
+                        track.x,
+                        track.y - self.s(3.0),
+                        track.w,
+                        track.h + self.s(6.0),
+                    );
+                    if zone.contains(x, y) {
+                        return Hover::ThumbDiffH;
+                    }
+                }
                 if let Some(mm) = self.mini_rect(g.diff_body) {
                     if mm.contains(x, y) {
                         return Hover::MiniDiff;
@@ -1870,6 +1978,7 @@ impl App {
         let n = self.diff.as_ref().map(|d| d.lines.len()).unwrap_or(0);
         if self.diff_layout_gen == self.diff_gen
             && self.diff_layout_dpi == self.dpi
+            && self.diff_layout_wrap == self.wrap
             && self.diff_heights_w == text_w
             && self.diff_heights.len() == n
             && self.diff_line_runs.len() == n
@@ -1877,11 +1986,13 @@ impl App {
             return;
         }
         self.diff_heights.clear();
+        self.diff_content_w = 0;
         self.diff_heights_w = text_w;
         self.diff_runs.clear();
         self.diff_line_runs.clear();
         self.diff_layout_gen = self.diff_gen;
         self.diff_layout_dpi = self.dpi;
+        self.diff_layout_wrap = self.wrap;
         if text_w <= 0 {
             return;
         }
@@ -1904,6 +2015,9 @@ impl App {
         if let Some(d) = &self.diff {
             for line in &d.lines {
                 let first = runs.len() as u32;
+                // В режиме без переноса строка раскладывается «бесконечно
+                // широкой», но высота у неё всё равно одна.
+                let layout_w = if self.wrap { text_w } else { i32::MAX };
                 let wraps = match line.kind {
                     DiffKind::Add | DiffKind::Del | DiffKind::Ctx
                         if lang != Lang::None =>
@@ -1920,12 +2034,21 @@ impl App {
                                 spans
                             }
                         };
-                        wrap_diff_line(&line.text, &spans, text_w, line_h, cw, &mut runs)
+                        wrap_diff_line(&line.text, &spans, layout_w, line_h, cw, &mut runs)
                     }
-                    _ => wrap_diff_line(&line.text, &[], text_w, line_h, cw, &mut runs),
+                    _ => wrap_diff_line(&line.text, &[], layout_w, line_h, cw, &mut runs),
                 };
-                heights.push(wraps * line_h);
+                heights.push(if self.wrap { wraps * line_h } else { line_h });
                 line_runs.push((first, runs.len() as u32 - first));
+                // Самая длинная строка задаёт предел горизонтальной прокрутки.
+                let mut line_w = 0;
+                for run in &runs[first as usize..] {
+                    let a = (run.start as usize).min(line.text.len());
+                    let b = (run.end as usize).min(line.text.len());
+                    let w = run.x + cells_width(&line.text[a..b], cw);
+                    line_w = line_w.max(w);
+                }
+                self.diff_content_w = self.diff_content_w.max(line_w);
             }
         }
 
@@ -1947,7 +2070,12 @@ impl App {
         let hh = g.diff_head.h;
         let top_h = self.s(22.0);
         let has_file = self.diff_path.is_some();
-        let right = g.btn_diff_close.x - self.s(12.0);
+        // Статистика и имя файла не должны заезжать под кнопку переноса.
+        let right = if has_file {
+            g.btn_diff_wrap.x - self.s(8.0)
+        } else {
+            g.btn_diff_close.x - self.s(12.0)
+        };
 
         // статистика +/− — первая строка, справа
         let mut stats_left = right;
@@ -2026,6 +2154,42 @@ impl App {
             p.line((cx + d) as f32, (cy - d) as f32, (cx - d) as f32, (cy + d) as f32, lw2, cc);
         }
 
+        // Переключатель переноса строк: активный режим без переноса подсвечен,
+        // иконка показывает текущее поведение (стрелка переноса или вправо).
+        if has_file {
+            let enabled = self.diff_img.is_none();
+            let wrap_hot = enabled && self.hover == Hover::BtnDiffWrap;
+            if wrap_hot || (!self.wrap && enabled) {
+                let bg = if !self.wrap { ACCENT_SOFT } else { BTN_HOVER };
+                p.round(g.btn_diff_wrap, self.s(4.0) as f32, bg);
+            }
+            let ic = if !enabled {
+                TEXT_FAINT
+            } else if wrap_hot || !self.wrap {
+                TEXT
+            } else {
+                TEXT_DIM
+            };
+            let cx = g.btn_diff_wrap.x + g.btn_diff_wrap.w / 2;
+            let cy = g.btn_diff_wrap.y + g.btn_diff_wrap.h / 2;
+            let lw = 1.3;
+            if self.wrap {
+                // Перенос: линия вправо, вниз и обратно влево со стрелкой.
+                let (l, r, t, b) = (cx - 5, cx + 5, cy - 3, cy + 3);
+                p.line(l as f32, t as f32, r as f32, t as f32, lw, ic);
+                p.line(r as f32, t as f32, r as f32, b as f32, lw, ic);
+                p.line(r as f32, b as f32, l as f32, b as f32, lw, ic);
+                p.line(l as f32, b as f32, (l + 3) as f32, (b - 3) as f32, lw, ic);
+                p.line(l as f32, b as f32, (l + 3) as f32, (b + 3) as f32, lw, ic);
+            } else {
+                // Без переноса: длинная строка уходит вправо.
+                p.line((cx - 6) as f32, (cy - 2) as f32, (cx + 6) as f32, (cy - 2) as f32, lw, ic);
+                p.line((cx + 6) as f32, (cy - 2) as f32, (cx + 3) as f32, (cy - 5) as f32, lw, ic);
+                p.line((cx + 6) as f32, (cy - 2) as f32, (cx + 3) as f32, (cy + 1) as f32, lw, ic);
+                p.line((cx - 6) as f32, (cy + 3) as f32, (cx + 3) as f32, (cy + 3) as f32, lw, ic);
+            }
+        }
+
         let body = g.diff_body;
         if body.h <= 0 {
             return;
@@ -2094,16 +2258,17 @@ impl App {
         }
 
         // Две колонки номеров: старая и новая версия, затем маркер и текст.
-        let gutter = self.s(82.0);
-        let text_x = body.x + gutter;
+        let text_x = body.x + self.s(82.0);
         // Место под миникарту и скроллбар резервируем сразу: иначе на первом
         // кадре содержимое ещё не измерено и панель успела бы «прыгнуть».
-        let reserve = self.diff.is_some() && body.h >= self.s(80.0);
-        let text_w = (body.right()
-            - if reserve { self.s(34.0) } else { self.s(18.0) }
-            - text_x)
-            .max(0);
+        let text_w = self.diff_text_w(body);
         self.ensure_diff_layout(p, text_w);
+        let hmax = self.diff_hscroll_max(body);
+        self.diff_hscroll = self.diff_hscroll.clamp(0, hmax);
+        // В координатах отрисовки сдвиг в физических px; округление не должно
+        // оставлять пустоту справа.
+        let phys_max = (self.diff_content_w - text_w).max(0);
+        let hx = self.s(self.diff_hscroll as f32).min(phys_max);
         let mini = self.mini_rect(body);
         let content = self.diff_content_h();
         let maxs = (content - body.h as f32).max(0.0);
@@ -2150,45 +2315,11 @@ impl App {
                 }
                 let (rs, rn) = self.diff_line_runs.get(i).copied().unwrap_or((0, 0));
                 let runs = &self.diff_runs[rs as usize..(rs + rn) as usize];
-                // Реально изменённые фрагменты внутри пары `−`/`+` — ярче фона
-                // строки. Так видно, что именно поменялось, а не только строка.
-                let mark_bg = match line.kind {
-                    DiffKind::Add => Some(tint(GREEN, PANEL_2, 0.28)),
-                    DiffKind::Del => Some(tint(RED, PANEL_2, 0.28)),
-                    _ => None,
-                };
-                if let Some(mbg) = mark_bg {
-                    let (ms, mn) = self.diff_mark_lines.get(i).copied().unwrap_or((0, 0));
-                    for &(ma, mb) in &self.diff_marks[ms as usize..(ms + mn) as usize] {
-                        for run in runs {
-                            let a = (run.start.max(ma) as usize).min(line.text.len());
-                            let b = (run.end.min(mb) as usize).min(line.text.len());
-                            if a < b {
-                                let x = text_x
-                                    + run.x
-                                    + cells_width(&line.text[run.start as usize..a], cw);
-                                let w = cells_width(&line.text[a..b], cw);
-                                p.fill(Rect::new(x, rr.y + run.y, w, first_h), mbg);
-                            }
-                        }
-                    }
-                }
-                if line.kind == DiffKind::Hunk || line.kind == DiffKind::Meta {
-                    for run in runs {
-                        draw_run(
-                            p,
-                            &line.text,
-                            run,
-                            text_x,
-                            rr.y,
-                            text_w,
-                            first_h,
-                            fg,
-                            self.fonts.mono_small,
-                        );
-                    }
-                } else {
-                    let nh = first_h.min(rr.h);
+                let hunk = matches!(line.kind, DiffKind::Hunk | DiffKind::Meta);
+                let nh = first_h.min(rr.h);
+                // Номера строк и маркер всегда на месте: горизонтальная
+                // прокрутка двигает только текст.
+                if !hunk {
                     // Две колонки: старая и новая нумерация (как в обычном
                     // unified diff). У `−` заполнена левая, у `+` — правая.
                     let old_label = line.old.map(|n| n.to_string()).unwrap_or_default();
@@ -2219,6 +2350,52 @@ impl App {
                         self.fonts.mono_small,
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
                     );
+                }
+                // Реально изменённые фрагменты внутри пары `−`/`+` — ярче фона
+                // строки. Так видно, что именно поменялось, а не только строка.
+                let mark_bg = match line.kind {
+                    DiffKind::Add => Some(tint(GREEN, PANEL_2, 0.28)),
+                    DiffKind::Del => Some(tint(RED, PANEL_2, 0.28)),
+                    _ => None,
+                };
+                if let Some(mbg) = mark_bg {
+                    let (ms, mn) = self.diff_mark_lines.get(i).copied().unwrap_or((0, 0));
+                    for &(ma, mb) in &self.diff_marks[ms as usize..(ms + mn) as usize] {
+                        for run in runs {
+                            let a = (run.start.max(ma) as usize).min(line.text.len());
+                            let b = (run.end.min(mb) as usize).min(line.text.len());
+                            if a < b {
+                                let x = text_x
+                                    + run.x
+                                    + cells_width(&line.text[run.start as usize..a], cw)
+                                    - hx;
+                                let w = cells_width(&line.text[a..b], cw);
+                                let x0 = x.max(text_x);
+                                let x1 = (x + w).min(text_x + text_w);
+                                if x0 < x1 {
+                                    p.fill(Rect::new(x0, rr.y + run.y, x1 - x0, first_h), mbg);
+                                }
+                            }
+                        }
+                    }
+                }
+                if hunk {
+                    for run in runs {
+                        draw_run(
+                            p,
+                            &line.text,
+                            run,
+                            text_x,
+                            rr.y,
+                            text_w,
+                            first_h,
+                            fg,
+                            self.fonts.mono_small,
+                            cw,
+                            hx,
+                        );
+                    }
+                } else {
                     for run in runs {
                         // Git-изменения показываем только фоном: обычный текст
                         // остаётся нейтральным, цвет даёт лишь подсветка.
@@ -2237,6 +2414,8 @@ impl App {
                             first_h,
                             color,
                             self.fonts.mono_small,
+                            cw,
+                            hx,
                         );
                     }
                 }
@@ -2267,6 +2446,18 @@ impl App {
             p.round(
                 thumb,
                 self.s(3.0) as f32,
+                if hot { SCROLL_THUMB_HOVER } else { SCROLL_THUMB },
+            );
+        }
+
+        // Горизонтальный скроллбар — только в режиме без переноса и когда
+        // содержимое действительно шире области.
+        if let Some((track, thumb)) = self.hscrollbar(body) {
+            p.round(track, self.s(2.0) as f32, mix(SCROLL_THUMB, PANEL_2, 0.5));
+            let hot = self.hover == Hover::ThumbDiffH;
+            p.round(
+                thumb,
+                self.s(2.0) as f32,
                 if hot { SCROLL_THUMB_HOVER } else { SCROLL_THUMB },
             );
         }
@@ -2665,6 +2856,7 @@ impl App {
             },
             Hover::Row(i) => self.select(i),
             Hover::BtnDiffClose => self.clear_diff(),
+            Hover::BtnDiffWrap => self.toggle_diff_wrap(),
             Hover::FileRow(i) => {
                 if let Some(f) = self.detail.as_ref().and_then(|d| d.files.get(i)) {
                     let path = f.path.clone();
@@ -2696,6 +2888,22 @@ impl App {
                 self.drag = Some(Drag::MiniDiff);
                 unsafe {
                     SetCapture(self.hwnd);
+                }
+            }
+            Hover::ThumbDiffH => {
+                if let Some((_, thumb)) = self.hscrollbar(g.diff_body) {
+                    // Клик по треку — сразу перемотка, затем тащим бегунок.
+                    if !thumb.contains(x, y) {
+                        self.hscroll_to(x, g.diff_body);
+                    }
+                    self.drag = Some(Drag::ThumbDiffH {
+                        grab_x: x,
+                        scroll0: self.diff_hscroll,
+                        thumb_w: thumb.w,
+                    });
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
                 }
             }
             Hover::ThumbMain => {
@@ -2755,6 +2963,16 @@ impl App {
                         self.diff_scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
                     }
                 }
+                Drag::ThumbDiffH { grab_x, scroll0, thumb_w } => {
+                    if let Some((track, _)) = self.hscrollbar(g.diff_body) {
+                        let range = (track.w - thumb_w).max(1) as f32;
+                        let maxs = self.diff_hscroll_max(g.diff_body) as f32;
+                        let dx = (x - grab_x) as f32;
+                        self.diff_hscroll = (scroll0 as f32 + dx * maxs / range)
+                            .round()
+                            .clamp(0.0, maxs) as i32;
+                    }
+                }
                 Drag::MiniDiff => self.mini_scroll_to(y, &g),
             }
             self.invalidate();
@@ -2804,13 +3022,21 @@ impl App {
         }
     }
 
-    pub fn on_wheel(&mut self, x: i32, y: i32, delta: i32) {
+    pub fn on_wheel(&mut self, x: i32, y: i32, delta: i32, shift: bool) {
         self.clear_tooltip();
         let g = self.geom();
         let step = self.row_h() * 3.0 * (delta as f32 / 120.0);
         if g.diff.h > 0 && g.diff.contains(x, y) {
-            let max = (self.diff_content_h() - g.diff_body.h as f32).max(0.0);
-            self.diff_scroll = (self.diff_scroll - step).clamp(0.0, max);
+            if shift && !self.wrap && self.diff_img.is_none() {
+                // Shift+колесо — горизонтальная прокрутка примерно на 3 символа.
+                let cw = (self.s(7.0) as f32 / self.scale).round().max(1.0) as i32;
+                let dx = delta * 3 * cw / 120;
+                let max = self.diff_hscroll_max(g.diff_body);
+                self.diff_hscroll = (self.diff_hscroll - dx).clamp(0, max);
+            } else {
+                let max = (self.diff_content_h() - g.diff_body.h as f32).max(0.0);
+                self.diff_scroll = (self.diff_scroll - step).clamp(0.0, max);
+            }
         } else if g.list.contains(x, y) || g.center.contains(x, y) {
             let max = self.max_scroll(g.list.h);
             self.scroll = (self.scroll - step).clamp(0.0, max);
@@ -2862,6 +3088,7 @@ impl App {
             | Hover::BtnMax
             | Hover::BtnClose
             | Hover::BtnDiffClose
+            | Hover::BtnDiffWrap
             | Hover::EmptyOpen
             | Hover::FileRow(_)
             | Hover::MiniDiff
@@ -2983,15 +3210,27 @@ fn draw_run(
     line_h: i32,
     color: u32,
     font: HFONT,
+    cw: i32,
+    hx: i32,
 ) {
-    let a = (run.start as usize).min(text.len());
+    let mut a = (run.start as usize).min(text.len());
     let b = (run.end as usize).min(text.len());
     if a >= b {
         return;
     }
-    let x = text_x + run.x;
+    let mut x = text_x + run.x - hx;
     let y = line_y + run.y;
-    let w = text_w - run.x;
+    // При горизонтальной прокрутке отбрасываем символы, ушедшие левее
+    // текстовой области: иначе они заезжали бы под номера строк.
+    while a < b && x < text_x {
+        let c = text[a..].chars().next().unwrap();
+        x += char_cells(c) * cw;
+        a += c.len_utf8();
+    }
+    if a >= b {
+        return;
+    }
+    let w = text_x + text_w - x;
     if w <= 0 {
         return;
     }
