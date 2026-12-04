@@ -18,12 +18,15 @@ const WM_JOB: UINT = WM_APP + 1;
 const TIMER_TOOLTIP: usize = 1;
 const TIMER_ANIM: usize = 2;
 const TIMER_CACHE: usize = 3;
+const TIMER_CARET: usize = 4;
 /// Задержка перед показом тела коммита (мс).
 const TOOLTIP_DELAY: UINT = 700;
 /// Период анимации GIF: кадры обычно 50–100 мс, 25 мс достаточно точно.
 const ANIM_TICK: UINT = 25;
 /// Как часто подчищать просроченный кеш diff (мс).
 const CACHE_TICK: UINT = 10_000;
+/// Мигание каретки поиска (мс).
+const CARET_TICK: UINT = 530;
 
 /// Команды контекстного меню.
 const CTX_COPY: u32 = 1;
@@ -362,6 +365,9 @@ pub struct App {
     /// Совпадения: (строка diff, байтовое начало, байтовый конец).
     find_matches: Vec<(usize, usize, usize)>,
     find_cur: usize,
+    /// Видима ли каретка в поле поиска (мигает по таймеру).
+    find_caret: bool,
+    caret_timer_on: bool,
 
     dpi: u32,
     scale: f32,
@@ -449,6 +455,8 @@ impl App {
             find_query: String::new(),
             find_matches: Vec::new(),
             find_cur: 0,
+            find_caret: true,
+            caret_timer_on: false,
             dpi,
             scale: dpi as f32 / 96.0,
             cw: 0,
@@ -787,6 +795,22 @@ impl App {
     fn sync_anim(&mut self) {
         let on = self.diff_img.as_ref().is_some_and(ImageDiffView::animated);
         self.set_anim(on);
+    }
+
+    /// Мигающая каретка в поле поиска: включается вместе с панелью.
+    fn set_caret_timer(&mut self, on: bool) {
+        if self.caret_timer_on == on {
+            return;
+        }
+        self.caret_timer_on = on;
+        self.find_caret = true;
+        unsafe {
+            if on {
+                SetTimer(self.hwnd, TIMER_CARET, CARET_TICK, std::ptr::null());
+            } else {
+                KillTimer(self.hwnd, TIMER_CARET);
+            }
+        }
     }
 
     /// Кеш diff чистится по таймеру: иначе картинки висят в памяти, пока
@@ -2425,7 +2449,14 @@ impl App {
         if field.w <= 0 || field.h <= 0 {
             return;
         }
-        let inner = field.inset(self.s(6.0));
+        // Поле выше текста на пару пикселей: иначе нижние части букв
+        // обрезаются клипом внутренней области.
+        let inner = Rect::new(
+            field.x + self.s(6.0),
+            field.y + self.s(1.0),
+            (field.w - self.s(12.0)).max(0),
+            (field.h - self.s(2.0)).max(0),
+        );
         let placeholder = "Поиск по файлу";
         let ph_w = p.text_width(placeholder, self.fonts.mono_small);
         let query = &self.find_query;
@@ -2457,20 +2488,22 @@ impl App {
             );
         }
         p.unclip(saved);
-        let caret_x = if query.is_empty() {
-            (inner.x + ph_w + self.s(2.0)).min(inner.right() - caret_w)
-        } else {
-            (query_x + query_w).min(inner.right() - caret_w)
-        };
-        p.fill(
-            Rect::new(
-                caret_x,
-                inner.y + self.s(2.0),
-                caret_w,
-                (inner.h - self.s(4.0)).max(1),
-            ),
-            ACCENT,
-        );
+        if self.find_caret {
+            let caret_x = if query.is_empty() {
+                (inner.x + ph_w + self.s(2.0)).min(inner.right() - caret_w)
+            } else {
+                (query_x + query_w).min(inner.right() - caret_w)
+            };
+            p.fill(
+                Rect::new(
+                    caret_x,
+                    inner.y + self.s(2.0),
+                    caret_w,
+                    (inner.h - self.s(4.0)).max(1),
+                ),
+                ACCENT,
+            );
+        }
     }
 
     fn draw_diff(&mut self, p: &mut Painter, g: &Geom) {
@@ -2861,45 +2894,45 @@ impl App {
                     }
                     mi += 1;
                 }
+                let sel = self.diff_sel_parts(i);
                 if hunk {
-                    for run in runs {
-                        draw_run(
-                            p,
-                            &line.text,
-                            run,
-                            text_x,
-                            rr.y,
-                            text_w,
-                            first_h,
-                            fg,
-                            self.fonts.mono_small,
-                            cw,
-                            hx,
-                        );
-                    }
+                    draw_runs_selected(
+                        p,
+                        &line.text,
+                        runs,
+                        text_x,
+                        rr.y,
+                        text_w,
+                        first_h,
+                        cw,
+                        hx,
+                        sel,
+                        |_| fg,
+                        self.fonts.mono_small,
+                    );
                 } else {
-                    for run in runs {
-                        // Git-изменения показываем только фоном: обычный текст
-                        // остаётся нейтральным, цвет даёт лишь подсветка.
-                        let color = if run.syn == Syn::Plain {
-                            TEXT
-                        } else {
-                            syn_color(run.syn)
-                        };
-                        draw_run(
-                            p,
-                            &line.text,
-                            run,
-                            text_x,
-                            rr.y,
-                            text_w,
-                            first_h,
-                            color,
-                            self.fonts.mono_small,
-                            cw,
-                            hx,
-                        );
-                    }
+                    // Git-изменения показываем только фоном: обычный текст
+                    // остаётся нейтральным, цвет даёт лишь подсветка.
+                    draw_runs_selected(
+                        p,
+                        &line.text,
+                        runs,
+                        text_x,
+                        rr.y,
+                        text_w,
+                        first_h,
+                        cw,
+                        hx,
+                        sel,
+                        |run| {
+                            if run.syn == Syn::Plain {
+                                TEXT
+                            } else {
+                                syn_color(run.syn)
+                            }
+                        },
+                        self.fonts.mono_small,
+                    );
                 }
             }
             y += h;
@@ -3271,6 +3304,15 @@ impl App {
 
     /// Сработал таймер: анимация GIF или длительное наведение на коммит.
     pub fn on_timer(&mut self, id: usize) {
+        if id == TIMER_CARET {
+            if !self.find_open {
+                self.set_caret_timer(false);
+                return;
+            }
+            self.find_caret = !self.find_caret;
+            self.invalidate();
+            return;
+        }
         if id == TIMER_CACHE {
             self.diff_cache.prune();
             if self.diff_cache.is_empty() {
@@ -3659,10 +3701,12 @@ impl App {
         self.find_query.clear();
         self.find_matches.clear();
         self.find_cur = 0;
+        self.set_caret_timer(false);
     }
 
     /// Закрыть панель, сняв подсветку, но не очищая запрос.
     fn close_find(&mut self) {
+        self.set_caret_timer(false);
         if !self.find_open && self.find_matches.is_empty() {
             return;
         }
@@ -3682,6 +3726,7 @@ impl App {
             return;
         }
         self.find_open = true;
+        self.set_caret_timer(true);
         self.find_query_changed();
     }
 
@@ -3861,6 +3906,8 @@ impl App {
         if !self.find_open {
             return;
         }
+        // Любой ввод снова показывает каретку, не дожидаясь такта таймера.
+        self.find_caret = true;
         if ch == 0x08 {
             if self.find_query.pop().is_some() {
                 self.find_query_changed();
@@ -4203,6 +4250,64 @@ fn draw_chevron(p: &mut Painter, r: Rect, up: bool, color: u32, u: i32) {
     let dy = if up { 1.0 } else { -1.0 };
     p.line(cx - w, cy + h * 0.5 * dy, cx, cy - h * 0.5 * dy, 1.4, color);
     p.line(cx, cy - h * 0.5 * dy, cx + w, cy + h * 0.5 * dy, 1.4, color);
+}
+
+/// Нарисовать фрагменты строки, осветляя выбранные символы: в редакторах
+/// выделенный текст всегда контрастнее обычного.
+#[allow(clippy::too_many_arguments)]
+fn draw_runs_selected<F>(
+    p: &mut Painter,
+    text: &str,
+    runs: &[DiffRun],
+    text_x: i32,
+    line_y: i32,
+    text_w: i32,
+    line_h: i32,
+    cw: i32,
+    hx: i32,
+    sel: Option<(usize, usize)>,
+    color_of: F,
+    font: HFONT,
+) where
+    F: Fn(&DiffRun) -> u32,
+{
+    for run in runs {
+        let rs = (run.start as usize).min(text.len());
+        let re = (run.end as usize).min(text.len());
+        if rs >= re {
+            continue;
+        }
+        let color = color_of(run);
+        let Some((a, b)) = sel.filter(|&(a, b)| a < b && b > rs && a < re) else {
+            draw_run(p, text, run, text_x, line_y, text_w, line_h, color, font, cw, hx);
+            continue;
+        };
+        let a = a.max(rs);
+        let b = b.min(re);
+        if rs < a {
+            let sub = DiffRun { start: rs as u32, end: a as u32, syn: run.syn, x: run.x, y: run.y };
+            draw_run(p, text, &sub, text_x, line_y, text_w, line_h, color, font, cw, hx);
+        }
+        let sub = DiffRun {
+            start: a as u32,
+            end: b as u32,
+            syn: run.syn,
+            x: run.x + cells_width(&text[rs..a], cw),
+            y: run.y,
+        };
+        let bright = mix(color, 0xFFFF_FFFF, 0.6);
+        draw_run(p, text, &sub, text_x, line_y, text_w, line_h, bright, font, cw, hx);
+        if b < re {
+            let sub = DiffRun {
+                start: b as u32,
+                end: re as u32,
+                syn: run.syn,
+                x: run.x + cells_width(&text[rs..b], cw),
+                y: run.y,
+            };
+            draw_run(p, text, &sub, text_x, line_y, text_w, line_h, color, font, cw, hx);
+        }
+    }
 }
 
 fn draw_run(
