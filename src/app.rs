@@ -284,6 +284,9 @@ pub struct App {
     diff_line_runs: Vec<(u32, u32)>,
     diff_layout_gen: u64,
     diff_layout_dpi: u32,
+    /// Изменённые фрагменты внутри пар удалённая/добавленная строка.
+    diff_marks: Vec<(u32, u32)>,
+    diff_mark_lines: Vec<(u32, u32)>,
     diff_gen: u64,
     /// Прокрутить к первой правке после загрузки diff (файл показан целиком).
     diff_jump: bool,
@@ -354,6 +357,8 @@ impl App {
             diff_line_runs: Vec::new(),
             diff_layout_gen: 0,
             diff_layout_dpi: 0,
+            diff_marks: Vec::new(),
+            diff_mark_lines: Vec::new(),
             diff_gen: 0,
             diff_jump: false,
             dpi,
@@ -576,6 +581,8 @@ impl App {
         self.diff_heights_w = 0;
         self.diff_runs.clear();
         self.diff_line_runs.clear();
+        self.diff_marks.clear();
+        self.diff_mark_lines.clear();
         self.diff_gen += 1;
         let gen = self.diff_gen;
         self.spawn_job(move || {
@@ -607,6 +614,8 @@ impl App {
         self.diff_heights_w = 0;
         self.diff_runs.clear();
         self.diff_line_runs.clear();
+        self.diff_marks.clear();
+        self.diff_mark_lines.clear();
         self.diff_gen += 1;
         self.invalidate();
     }
@@ -732,10 +741,15 @@ impl App {
                     self.diff_heights_w = 0;
                     self.diff_runs.clear();
                     self.diff_line_runs.clear();
+                    self.diff_marks.clear();
+                    self.diff_mark_lines.clear();
                     match res {
                         Ok(mut d) => {
                             self.diff_error = None;
                             self.diff_img = d.image.take().map(ImageDiffView::new);
+                            let (marks, mark_lines) = inline_marks(&d.lines);
+                            self.diff_marks = marks;
+                            self.diff_mark_lines = mark_lines;
                             self.diff = Some(d);
                         }
                         Err(e) => {
@@ -2205,6 +2219,7 @@ impl App {
         let mut y = body.y + self.s(4.0) - self.diff_scroll.round() as i32;
         let num_w = self.s(30.0);
         let first_h = self.s(16.0);
+        let cw = (p.measure("0000000000", self.fonts.mono_small) / 10).max(1);
         for (i, line) in d.lines.iter().enumerate() {
             let h = self.diff_heights.get(i).copied().unwrap_or(first_h);
             let rr = Rect::new(body.x, y, body.w, h);
@@ -2221,6 +2236,29 @@ impl App {
                 }
                 let (rs, rn) = self.diff_line_runs.get(i).copied().unwrap_or((0, 0));
                 let runs = &self.diff_runs[rs as usize..(rs + rn) as usize];
+                // Реально изменённые фрагменты внутри пары `−`/`+` — ярче фона
+                // строки. Так видно, что именно поменялось, а не только строка.
+                let mark_bg = match line.kind {
+                    DiffKind::Add => Some(tint(GREEN, PANEL_2, 0.28)),
+                    DiffKind::Del => Some(tint(RED, PANEL_2, 0.28)),
+                    _ => None,
+                };
+                if let Some(mbg) = mark_bg {
+                    let (ms, mn) = self.diff_mark_lines.get(i).copied().unwrap_or((0, 0));
+                    for &(ma, mb) in &self.diff_marks[ms as usize..(ms + mn) as usize] {
+                        for run in runs {
+                            let a = (run.start.max(ma) as usize).min(line.text.len());
+                            let b = (run.end.min(mb) as usize).min(line.text.len());
+                            if a < b {
+                                let x = text_x
+                                    + run.x
+                                    + cells_width(&line.text[run.start as usize..a], cw);
+                                let w = cells_width(&line.text[a..b], cw);
+                                p.fill(Rect::new(x, rr.y + run.y, w, first_h), mbg);
+                            }
+                        }
+                    }
+                }
                 if line.kind == DiffKind::Hunk || line.kind == DiffKind::Meta {
                     for run in runs {
                         draw_run(
@@ -2267,10 +2305,7 @@ impl App {
                         // Git-изменения показываем только фоном: обычный текст
                         // остаётся нейтральным, цвет даёт лишь подсветка.
                         let color = if run.syn == Syn::Plain {
-                            match line.kind {
-                                DiffKind::Add | DiffKind::Del => TEXT_DIM,
-                                _ => fg,
-                            }
+                            TEXT
                         } else {
                             syn_color(run.syn)
                         };
@@ -3260,4 +3295,227 @@ fn wrap_diff_line(
 
     wraps
 }
+
+// ---------------------------------------------------------------------------
+// Пословный diff внутри пар `−`/`+`
+// ---------------------------------------------------------------------------
+
+/// Найти изменённые фрагменты для пар удалённая/добавленная строка.
+/// Возвращает плоский список диапазонов и диапазоны по строкам diff.
+fn inline_marks(lines: &[git::DiffLine]) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+    let mut marks: Vec<(u32, u32)> = Vec::new();
+    let mut per_line = vec![(0u32, 0u32); lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != DiffKind::Del {
+            i += 1;
+            continue;
+        }
+        let d0 = i;
+        while i < lines.len() && lines[i].kind == DiffKind::Del {
+            i += 1;
+        }
+        let d1 = i;
+        let a0 = i;
+        while i < lines.len() && lines[i].kind == DiffKind::Add {
+            i += 1;
+        }
+        let a1 = i;
+        let pairs = (d1 - d0).min(a1 - a0);
+        for k in 0..pairs {
+            let (ra, rb) = line_changes(&lines[d0 + k].text, &lines[a0 + k].text);
+            push_marks(&mut marks, &mut per_line, d0 + k, ra);
+            push_marks(&mut marks, &mut per_line, a0 + k, rb);
+        }
+    }
+    (marks, per_line)
+}
+
+fn push_marks(
+    marks: &mut Vec<(u32, u32)>,
+    per_line: &mut [(u32, u32)],
+    line: usize,
+    ranges: Vec<(u32, u32)>,
+) {
+    if ranges.is_empty() {
+        return;
+    }
+    let start = marks.len() as u32;
+    let count = ranges.len() as u32;
+    marks.extend(ranges);
+    per_line[line] = (start, count);
+}
+
+/// Непробельные «слова» строки.
+fn tokens(text: &str) -> Vec<(u32, u32)> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        while i < b.len() && !matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        out.push((start as u32, i as u32));
+    }
+    out
+}
+
+fn token_eq(a: &str, ta: (u32, u32), b: &str, tb: (u32, u32)) -> bool {
+    a[ta.0 as usize..ta.1 as usize] == b[tb.0 as usize..tb.1 as usize]
+}
+
+/// Изменённые диапазоны в двух строках: общий префикс/суффикс плюс LCS по
+/// средним словам. Для очень длинных строк LCS пропускается.
+fn line_changes(a: &str, b: &str) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+    let ta = tokens(a);
+    let tb = tokens(b);
+    if ta.is_empty() && tb.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut prefix = 0;
+    while prefix < ta.len() && prefix < tb.len() && token_eq(a, ta[prefix], b, tb[prefix]) {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < ta.len().saturating_sub(prefix)
+        && suffix < tb.len().saturating_sub(prefix)
+        && token_eq(a, ta[ta.len() - 1 - suffix], b, tb[tb.len() - 1 - suffix])
+    {
+        suffix += 1;
+    }
+
+    let ma = &ta[prefix..ta.len() - suffix];
+    let mb = &tb[prefix..tb.len() - suffix];
+    let (ca, cb) = lcs_changed(a, ma, b, mb);
+    let ra = changed_ranges(a, ma, &ca);
+    let rb = changed_ranges(b, mb, &cb);
+    refine_changed(a, ra, b, rb)
+}
+
+/// Сузить изменённые фрагменты до реально различающихся символов: в паре
+/// `{}`/`{:.2}` подсветится только `}` и `:.2`, а не общие кавычки и запятая.
+fn refine_changed(
+    a: &str,
+    mut ra: Vec<(u32, u32)>,
+    b: &str,
+    mut rb: Vec<(u32, u32)>,
+) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+    if ra.len() != rb.len() {
+        return (ra, rb);
+    }
+    let mut na = Vec::with_capacity(ra.len());
+    let mut nb = Vec::with_capacity(rb.len());
+    for i in 0..ra.len() {
+        let (as_, ae) = ra[i];
+        let (bs, be) = rb[i];
+        let x: Vec<char> = a[as_ as usize..ae as usize].chars().collect();
+        let y: Vec<char> = b[bs as usize..be as usize].chars().collect();
+        let mut p = 0;
+        while p < x.len() && p < y.len() && x[p] == y[p] {
+            p += 1;
+        }
+        let mut s = 0;
+        while s < x.len().saturating_sub(p)
+            && s < y.len().saturating_sub(p)
+            && x[x.len() - 1 - s] == y[y.len() - 1 - s]
+        {
+            s += 1;
+        }
+        let a_start = as_ as usize + x[..p].iter().map(|c| c.len_utf8()).sum::<usize>();
+        let a_end = ae as usize
+            - x[x.len().saturating_sub(s)..]
+                .iter()
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+        let b_start = bs as usize + y[..p].iter().map(|c| c.len_utf8()).sum::<usize>();
+        let b_end = be as usize
+            - y[y.len().saturating_sub(s)..]
+                .iter()
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+        if a_start < a_end {
+            na.push((a_start as u32, a_end as u32));
+        }
+        if b_start < b_end {
+            nb.push((b_start as u32, b_end as u32));
+        }
+    }
+    ra = na;
+    rb = nb;
+    (ra, rb)
+}
+
+fn lcs_changed(
+    a: &str,
+    ta: &[(u32, u32)],
+    b: &str,
+    tb: &[(u32, u32)],
+) -> (Vec<bool>, Vec<bool>) {
+    let n = ta.len();
+    let m = tb.len();
+    let mut ca = vec![false; n];
+    let mut cb = vec![false; m];
+    if n == 0 || m == 0 {
+        return (ca, cb);
+    }
+    // Совсем длинные строки не тянем: подсветим весь средний кусок.
+    if n.saturating_mul(m) > 40_000 {
+        return (ca, cb);
+    }
+
+    let w = m + 1;
+    let mut dp = vec![0u16; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * w + j] = if token_eq(a, ta[i], b, tb[j]) {
+                dp[(i + 1) * w + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * w + j].max(dp[i * w + j + 1])
+            };
+        }
+    }
+
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if token_eq(a, ta[i], b, tb[j]) {
+            ca[i] = true;
+            cb[j] = true;
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * w + j] >= dp[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    (ca, cb)
+}
+
+/// Собрать диапазоны изменённых слов, склеивая соседние через пробелы.
+fn changed_ranges(text: &str, toks: &[(u32, u32)], matched: &[bool]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (i, &(s, e)) in toks.iter().enumerate() {
+        if matched[i] {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            let gap = &text[last.1 as usize..s as usize];
+            if gap.chars().all(|c| c == ' ' || c == '\t') {
+                last.1 = e;
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
 
