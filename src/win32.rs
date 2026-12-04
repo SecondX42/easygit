@@ -441,6 +441,7 @@ extern "system" {
     pub fn GdipDrawPath(g: *mut c_void, pen: *mut c_void, path: *mut c_void) -> i32;
     pub fn GdipDeletePath(path: *mut c_void) -> i32;
     pub fn GdipResetClip(g: *mut c_void) -> i32;
+    pub fn GdipSetClipRect(g: *mut c_void, x: f32, y: f32, w: f32, h: f32, mode: i32) -> i32;
 }
 
 #[link(name = "dwmapi")]

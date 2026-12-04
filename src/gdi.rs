@@ -43,6 +43,10 @@ pub const DT_CALCRECT: u32 = 0x0400;
 pub struct Painter {
     pub hdc: HDC,
     g: *mut c_void,
+    /// Текущая область отсечения. GDI+ не видит клип, выставленный на HDC
+    /// после создания Graphics, поэтому запоминаем его и применяем к каждому
+    /// новому Graphics в `g()`.
+    clip_rect: Option<Rect>,
 }
 
 impl Painter {
@@ -51,7 +55,7 @@ impl Painter {
             SetBkMode(hdc, TRANSPARENT);
             SelectObject(hdc, HGDIOBJ(font.0));
         }
-        Painter { hdc, g: std::ptr::null_mut() }
+        Painter { hdc, g: std::ptr::null_mut(), clip_rect: None }
     }
 
     fn g(&mut self) -> *mut c_void {
@@ -61,6 +65,16 @@ impl Painter {
                 if GdipCreateFromHDC(self.hdc, &mut g) == 0 {
                     GdipSetSmoothingMode(g, SMOOTHING_ANTIALIAS);
                     GdipSetPixelOffsetMode(g, PIXELOFFSET_HALF);
+                    if let Some(r) = self.clip_rect {
+                        GdipSetClipRect(
+                            g,
+                            r.x as f32,
+                            r.y as f32,
+                            r.w as f32,
+                            r.h as f32,
+                            0, // CombineModeReplace
+                        );
+                    }
                 }
                 self.g = g;
             }
@@ -236,6 +250,10 @@ impl Painter {
     }
 
     pub fn clip(&mut self, r: Rect) -> i32 {
+        // Живой Graphics держит собственный SaveDC на этом HDC: его удаление
+        // позже «отмотало» бы наш клип. Поэтому сначала доводим GDI+ до GDI.
+        self.to_gdi();
+        self.clip_rect = Some(r);
         unsafe {
             let saved = SaveDC(self.hdc);
             IntersectClipRect(self.hdc, r.x, r.y, r.right(), r.bottom());
@@ -244,6 +262,8 @@ impl Painter {
     }
 
     pub fn unclip(&mut self, saved: i32) {
+        self.to_gdi();
+        self.clip_rect = None;
         unsafe {
             RestoreDC(self.hdc, saved);
         }

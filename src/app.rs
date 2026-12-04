@@ -523,11 +523,10 @@ impl App {
                     }
                     if self.hover_pending.as_deref() == Some(hash.as_str()) {
                         self.hover_pending = None;
-                        if let Some(d) = self.detail_cache.get(&hash) {
-                            let subject = self.commit_subject(&hash);
-                            self.tooltip = tooltip_text(&d.body, &subject);
-                        }
                     }
+                    // Если курсор всё ещё на строке этого коммита — самое время
+                    // показать подсказку: детали уже в кеше.
+                    self.show_tooltip_if_hovered(&hash);
                     self.invalidate();
                 }
                 JobResult::Diff { gen, hash, path, res } => {
@@ -1577,10 +1576,21 @@ impl App {
             }
 
             if selected {
+                // Дорожки, которые идут ниже выбранного коммита, продлеваем
+                // через раскрытый блок: иначе линия графа рвётся на нём.
+                let cont: Vec<usize> =
+                    c.below.iter().chain(c.pass.iter()).copied().collect();
                 // Раскрываем выбранный коммит: тело сообщения и список файлов.
                 let h = self.draw_expanded(p, list, y + rr.h, gutter_w);
                 self.expanded_h = row_h + h;
                 extra = h;
+                let gap0 = y as f32 + row_h;
+                let gap1 = gap0 + h;
+                if gap1 > gap0 {
+                    for l in cont {
+                        p.line(cx(l), gap0, cx(l), gap1, 2.0, lane_color(l));
+                    }
+                }
             }
         }
 
@@ -2251,6 +2261,24 @@ impl App {
         }
     }
 
+    /// Показать подсказку, если курсор всё ещё на строке этого коммита, а
+    /// детали уже загрузились. Нужно и для выбранного коммита: его детали
+    /// грузятся и без наведения, и таймер успевает сдаться раньше ответа.
+    fn show_tooltip_if_hovered(&mut self, hash: &str) {
+        let Some(i) = self.tooltip_row else { return };
+        if self.hover != Hover::Row(i) {
+            return;
+        }
+        if self.commits.get(i).map(|c| c.hash.as_str()) != Some(hash) {
+            return;
+        }
+        let Some(d) = self.detail_cache.get(hash) else { return };
+        let subject = self.commit_subject(hash);
+        let text = tooltip_text(&d.body, &subject);
+        self.tooltip = text;
+        self.invalidate();
+    }
+
     /// Сработал таймер длительного наведения: показать тело коммита.
     pub fn on_timer(&mut self, id: usize) {
         if id != TIMER_TOOLTIP {
@@ -2415,10 +2443,16 @@ impl App {
                 self.arm_tooltip(i, x, y);
             }
             self.invalidate();
-        } else if self.tooltip_row.is_some() {
-            self.tooltip_pt = (x, y);
+        } else if let Hover::Row(i) = h {
             if self.tooltip.is_some() {
+                self.tooltip_pt = (x, y);
                 self.invalidate();
+            } else if self.tooltip_row.is_none() {
+                // Подсказку могли снять колесом или кликом — взводим заново,
+                // хотя курсор так и остался на той же строке.
+                self.arm_tooltip(i, x, y);
+            } else {
+                self.tooltip_pt = (x, y);
             }
         }
         if !self.tracking {
