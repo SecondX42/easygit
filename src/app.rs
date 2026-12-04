@@ -34,12 +34,7 @@ const CTX_SELECT_ALL: u32 = 4;
 const CTX_COMMIT_ID: u32 = 5;
 const CTX_COMMIT_MSG: u32 = 6;
 const CTX_FILE_PATH: u32 = 7;
-/// Пункты меню настроек (шестерёнка в шапке).
-const CTX_SET_WRAP: u32 = 20;
-const CTX_SET_SYNTAX: u32 = 21;
-const CTX_SET_MINIMAP: u32 = 22;
-const CTX_SET_TOOLTIPS: u32 = 23;
-const CTX_SET_RESET_DIFF: u32 = 24;
+/// Пункт меню настроек (шестерёнка в шапке).
 const CTX_SET_DEFAULTS: u32 = 25;
 
 const FW_NORMAL: i32 = 400;
@@ -127,8 +122,6 @@ struct MenuItem {
     id: u32,
     label: String,
     enabled: bool,
-    /// Отметка у переключателей в меню настроек.
-    checked: bool,
 }
 
 /// Собственное контекстное меню в стиле приложения (нативное светлое
@@ -144,8 +137,8 @@ struct MenuState {
     /// Цель команд: строка истории или файл раскрытого коммита.
     row: Option<usize>,
     file: Option<usize>,
-    /// Меню настроек: пункты с отметками, после команды остаётся открытым.
-    checkable: bool,
+    /// Открыто меню настроек (шестерёнка остаётся подсвеченной).
+    settings: bool,
 }
 
 /// Один кадр: GDI+ Bitmap поверх собственного BGRA-буфера.
@@ -1066,9 +1059,9 @@ impl App {
         let btn_y = self.s(9.0);
         let ctrl_w = self.s(46.0);
         let ctrl_x = self.cw - ctrl_w * 3;
-        let btn_settings = Rect::new(ctrl_x - self.s(8.0) - self.s(30.0), btn_y, self.s(30.0), btn_h);
+        let btn_settings = Rect::new(ctrl_x - ctrl_w, 0, ctrl_w, hh);
         let btn_open = Rect::new(
-            btn_settings.x - self.s(8.0) - btn_open_w,
+            btn_settings.x - self.s(10.0) - btn_open_w,
             btn_y,
             btn_open_w,
             btn_h,
@@ -1634,16 +1627,19 @@ impl App {
     }
 
     fn draw_settings_button(&self, p: &mut Painter, g: &Geom) {
-        let hot = self.hover == Hover::BtnSettings;
-        let menu_on = self.menu.as_ref().is_some_and(|m| m.checkable);
-        let bg = if hot || menu_on { BTN_HOVER } else { PANEL_TOP };
-        if hot || menu_on {
-            p.round(g.btn_settings, self.s(6.0) as f32, bg);
+        let hot = self.hover == Hover::BtnSettings
+            || self.menu.as_ref().is_some_and(|m| m.settings);
+        let bg = if hot { BTN_HOVER } else { PANEL_TOP };
+        if hot {
+            p.fill(
+                Rect::new(g.btn_settings.x, g.btn_settings.y, g.btn_settings.w, g.btn_settings.h - 1),
+                bg,
+            );
         }
-        let color = if hot || menu_on { TEXT } else { TEXT_DIM };
+        let color = if hot { TEXT } else { TEXT_DIM };
         let cx = g.btn_settings.x + g.btn_settings.w / 2;
         let cy = g.btn_settings.y + g.btn_settings.h / 2;
-        draw_gear(p, cx, cy, self.s(8.0), color, bg);
+        draw_gear(p, cx, cy, self.s(7.0), color, bg);
     }
 
     fn draw_caption_buttons(&self, p: &mut Painter, g: &Geom) {
@@ -4439,14 +4435,12 @@ impl App {
                 id: CTX_COPY,
                 label: "Копировать".into(),
                 enabled: self.diff_sel_nonempty(),
-                checked: false,
             });
-            items.push(MenuItem { id: 0, label: String::new(), enabled: false, checked: false });
+            items.push(MenuItem { id: 0, label: String::new(), enabled: false });
             items.push(MenuItem {
                 id: CTX_SELECT_ALL,
                 label: "Выделить всё".into(),
                 enabled: self.diff.as_ref().is_some_and(|d| !d.lines.is_empty()),
-                checked: false,
             });
         } else if let Hover::Row(i) = hit {
             row = Some(i);
@@ -4454,13 +4448,11 @@ impl App {
                 id: CTX_COMMIT_ID,
                 label: "Копировать ID коммита".into(),
                 enabled: true,
-                checked: false,
             });
             items.push(MenuItem {
                 id: CTX_COMMIT_MSG,
                 label: "Копировать сообщение".into(),
                 enabled: true,
-                checked: false,
             });
         } else if let Hover::FileRow(i) = hit {
             file = Some(i);
@@ -4468,7 +4460,6 @@ impl App {
                 id: CTX_FILE_PATH,
                 label: "Копировать путь файла".into(),
                 enabled: true,
-                checked: false,
             });
         } else {
             return true;
@@ -4483,30 +4474,20 @@ impl App {
             hot: None,
             row,
             file,
-            checkable: false,
+            settings: false,
         });
         self.invalidate();
         true
     }
 
-    /// Меню настроек у шестерёнки. Отметки берутся из текущего состояния,
-    /// поэтому после каждой команды меню пересобирается.
+    /// Меню настроек у шестерёнки. Пока в нём только сброс к значениям
+    /// по умолчанию; отдельные переключатели живут в шапке diff.
     fn open_settings_menu(&mut self, x: i32, y: i32) {
-        let item = |id: u32, label: &str, checked: bool| MenuItem {
-            id,
-            label: label.into(),
+        let items = vec![MenuItem {
+            id: CTX_SET_DEFAULTS,
+            label: "Настройки по умолчанию".into(),
             enabled: true,
-            checked,
-        };
-        let items = vec![
-            item(CTX_SET_WRAP, "Перенос строк в diff", self.wrap),
-            item(CTX_SET_SYNTAX, "Подсветка синтаксиса", self.syntax),
-            item(CTX_SET_MINIMAP, "Миникарта в diff", self.minimap),
-            item(CTX_SET_TOOLTIPS, "Подсказки коммитов", self.show_tooltips),
-            MenuItem { id: 0, label: String::new(), enabled: false, checked: false },
-            item(CTX_SET_RESET_DIFF, "Сбросить ширину diff", false),
-            item(CTX_SET_DEFAULTS, "Настройки по умолчанию", false),
-        ];
+        }];
         self.menu = Some(MenuState {
             x,
             y,
@@ -4516,7 +4497,7 @@ impl App {
             hot: None,
             row: None,
             file: None,
-            checkable: true,
+            settings: true,
         });
         self.invalidate();
     }
@@ -4525,24 +4506,16 @@ impl App {
     /// другой клик просто закрывает меню.
     fn menu_click(&mut self, x: i32, y: i32) {
         let Some(m) = self.menu.take() else { return };
-        let mut keep = false;
-        let (mx, my) = (m.x, m.y);
         if m.rect.contains(x, y) {
             for (idx, item) in m.items.iter().enumerate() {
                 let inside = m.rows.get(idx).is_some_and(|r| r.contains(x, y));
                 if item.id != 0 && inside {
                     if item.enabled {
                         self.run_menu_cmd(item.id, m.row, m.file);
-                        keep = m.checkable;
                     }
                     break;
                 }
             }
-        }
-        // Меню настроек не закрывается после переключения — так удобнее
-        // менять несколько параметров подряд; обновляем отметки.
-        if keep {
-            self.open_settings_menu(mx, my);
         }
         self.invalidate();
     }
@@ -4572,35 +4545,13 @@ impl App {
                     copy_text(&path);
                 }
             }
-            CTX_SET_WRAP => self.toggle_diff_wrap(),
-            CTX_SET_SYNTAX => {
-                self.syntax = !self.syntax;
-                self.save_settings();
-                self.invalidate();
-            }
-            CTX_SET_MINIMAP => {
-                self.minimap = !self.minimap;
-                self.save_settings();
-                self.invalidate();
-            }
-            CTX_SET_TOOLTIPS => {
-                self.show_tooltips = !self.show_tooltips;
-                if !self.show_tooltips {
-                    self.clear_tooltip();
-                }
-                self.save_settings();
-                self.invalidate();
-            }
-            CTX_SET_RESET_DIFF => {
-                self.diff_w = 0.0;
-                self.invalidate();
-            }
             CTX_SET_DEFAULTS => {
                 let d = util::Settings::default();
                 self.wrap = d.wrap;
                 self.syntax = d.syntax;
                 self.minimap = d.minimap;
                 self.show_tooltips = d.tooltips;
+                self.diff_w = 0.0;
                 self.diff_hscroll = 0;
                 self.clear_tooltip();
                 self.save_settings();
@@ -4633,21 +4584,13 @@ impl App {
         let top_pad = self.s(6.0);
         let base_w = self.s(140.0);
         let base_h = self.s(12.0);
-        let check_w = if self.menu.as_ref().is_some_and(|m| m.checkable) {
-            self.s(20.0)
-        } else {
-            0
-        };
-        let check_off = self.s(2.0);
-        let check_tick = self.s(4.0);
-        let check_len = self.s(10.0);
 
         let Some(m) = self.menu.as_mut() else { return };
         let mut w = base_w;
         let mut h = base_h;
         for item in &m.items {
             if item.id != 0 {
-                w = w.max(p.text_width(&item.label, font) + pad * 2 + check_w);
+                w = w.max(p.text_width(&item.label, font) + pad * 2);
             }
             h += if item.id == 0 { sep_h } else { item_h };
         }
@@ -4687,36 +4630,9 @@ impl App {
                     BTN_HOVER,
                 );
             }
-            if item.checked {
-                // Галочка слева, текст сдвинут на её колонку.
-                let cx = r.x + pad + check_off;
-                let cy = r.y + r.h / 2;
-                let c = if item.enabled { ACCENT } else { TEXT_FAINT };
-                p.line(
-                    cx as f32,
-                    cy as f32,
-                    (cx + check_tick) as f32,
-                    (cy + check_tick) as f32,
-                    1.6,
-                    c,
-                );
-                p.line(
-                    (cx + check_tick) as f32,
-                    (cy + check_tick) as f32,
-                    (cx + check_len) as f32,
-                    (cy - check_tick) as f32,
-                    1.6,
-                    c,
-                );
-            }
             p.text(
                 &item.label,
-                Rect::new(
-                    r.x + pad + check_w,
-                    r.y,
-                    (r.w - pad * 2 - check_w).max(0),
-                    r.h,
-                ),
+                Rect::new(r.x + pad, r.y, (r.w - pad * 2).max(0), r.h),
                 if item.enabled { TEXT } else { TEXT_FAINT },
                 font,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
