@@ -34,6 +34,25 @@ const SCROLL_TICK: UINT = 15;
 const SCROLL_EASE: f32 = 0.35;
 /// Ближе этого (логические px) прокрутка считается завершённой.
 const SCROLL_SNAP: f32 = 0.6;
+/// Предел зума в просмотре картинок (1.0 — вписать в область).
+const IMG_ZOOM_MAX: f32 = 8.0;
+/// Шаг зума на одно деление колеса.
+const IMG_ZOOM_STEP: f32 = 1.2;
+/// Двойной клик по картинке распознаём сами: сюда приходит и WM_LBUTTONDBLCLK.
+const IMG_DBL_CLICK: Duration = Duration::from_millis(400);
+
+// Клавиши, которых нет в `win32.rs`, но нужны просмотру картинок.
+const VK_SPACE: usize = 0x20;
+const VK_0: usize = 0x30;
+const VK_NUMPAD0: usize = 0x60;
+const VK_ADD: usize = 0x6B;
+const VK_SUBTRACT: usize = 0x6D;
+const VK_OEM_PLUS: usize = 0xBB;
+const VK_OEM_MINUS: usize = 0xBD;
+const VK_OEM_COMMA: usize = 0xBC;
+const VK_OEM_PERIOD: usize = 0xBE;
+const VK_OEM_4: usize = 0xDB;
+const VK_OEM_6: usize = 0xDD;
 
 /// Команды контекстного меню.
 const CTX_COPY: u32 = 1;
@@ -90,6 +109,13 @@ enum Hover {
     BtnClose,
     BtnDiffClose,
     BtnDiffWrap,
+    BtnImgZoomOut,
+    BtnImgZoomIn,
+    BtnImgReset,
+    BtnImgPrev,
+    BtnImgPlay,
+    BtnImgNext,
+    ImgPan,
     BtnFindClose,
     FindPrev,
     FindNext,
@@ -108,6 +134,8 @@ enum Drag {
     ThumbDiff { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDiffH { grab_x: i32, scroll0: i32, thumb_w: i32 },
     MiniDiff,
+    /// Панорама картинки: сдвиг в базовых (fit) пикселях.
+    ImagePan { grab_x: i32, grab_y: i32, pan_x: f32, pan_y: f32 },
     /// Выделение строк diff протяжкой; якорь лежит в `diff_anchor`.
     SelectDiff,
     /// Выделение текста в поле поиска мышью.
@@ -234,6 +262,13 @@ impl ImageView {
         self.next_at = now + Duration::from_millis(self.frames[self.current].delay_ms as u64);
         true
     }
+
+    /// Начать показ текущего кадра заново: после паузы он должен провисеть
+    /// свою задержку, а не перескочить сразу.
+    fn resume(&mut self, now: Instant) {
+        let delay = self.frames[self.current].delay_ms as u64;
+        self.next_at = now + Duration::from_millis(delay);
+    }
 }
 
 /// Превью «до/после» для выбранного файла-картинки.
@@ -243,6 +278,13 @@ struct ImageDiffView {
     old_error: Option<String>,
     new_error: Option<String>,
     unchanged: bool,
+    /// Общий для обеих версий зум: 1.0 — вписать в область.
+    zoom: f32,
+    /// Панорама в базовых (fit) пикселях: экранный сдвиг = pan * zoom.
+    pan_x: f32,
+    pan_y: f32,
+    /// Анимация на паузе: кадры не листаются таймером.
+    paused: bool,
 }
 
 impl ImageDiffView {
@@ -253,6 +295,10 @@ impl ImageDiffView {
             old_error: img.old_error,
             new_error: img.new_error,
             unchanged: img.unchanged,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            paused: false,
         };
         if let Some(p) = img.old {
             match ImageView::new(p) {
@@ -274,7 +320,50 @@ impl ImageDiffView {
             || self.new.as_ref().is_some_and(ImageView::animated)
     }
 
+    /// Анимация реально идёт: кадры есть и пауза не нажата.
+    fn playing(&self) -> bool {
+        self.animated() && !self.paused
+    }
+
+    /// Кадр для подписи в шапке: предпочитаем новую версию.
+    fn frame_info(&self) -> Option<(usize, usize)> {
+        self.new
+            .as_ref()
+            .filter(|v| v.animated())
+            .or_else(|| self.old.as_ref().filter(|v| v.animated()))
+            .map(|v| (v.current + 1, v.frames.len()))
+    }
+
+    /// Сдвинуть анимацию на `delta` кадров и поставить на паузу.
+    fn step(&mut self, delta: i64, now: Instant) -> bool {
+        let mut changed = false;
+        for v in [self.old.as_mut(), self.new.as_mut()].into_iter().flatten() {
+            if !v.animated() {
+                continue;
+            }
+            let n = v.frames.len() as i64;
+            v.current = (v.current as i64 + delta).rem_euclid(n) as usize;
+            v.resume(now);
+            changed = true;
+        }
+        if changed {
+            self.paused = true;
+        }
+        changed
+    }
+
+    /// Снять с паузы с текущего кадра.
+    fn play(&mut self, now: Instant) {
+        self.paused = false;
+        for v in [self.old.as_mut(), self.new.as_mut()].into_iter().flatten() {
+            v.resume(now);
+        }
+    }
+
     fn tick(&mut self, now: Instant) -> bool {
+        if self.paused {
+            return false;
+        }
         let mut changed = false;
         if let Some(v) = &mut self.old {
             changed |= v.tick(now);
@@ -284,6 +373,29 @@ impl ImageDiffView {
         }
         changed
     }
+}
+
+/// Одна сторона превью: подпись, картинка и возможная ошибка.
+struct ImageSide<'a> {
+    label: &'static str,
+    view: Option<&'a ImageView>,
+    err: Option<&'a str>,
+}
+
+/// Стороны превью в порядке отрисовки. У неизменённой картинки — одна.
+fn image_sides(img: &ImageDiffView) -> Vec<ImageSide<'_>> {
+    let mut items = Vec::new();
+    if img.unchanged && img.new.is_some() {
+        items.push(ImageSide { label: "без изменений", view: img.new.as_ref(), err: None });
+        return items;
+    }
+    if img.old.is_some() || img.old_error.is_some() {
+        items.push(ImageSide { label: "было", view: img.old.as_ref(), err: img.old_error.as_deref() });
+    }
+    if img.new.is_some() || img.new_error.is_some() {
+        items.push(ImageSide { label: "стало", view: img.new.as_ref(), err: img.new_error.as_deref() });
+    }
+    items
 }
 
 struct Geom {
@@ -303,6 +415,16 @@ struct Geom {
     split_diff: Rect,
     btn_diff_close: Rect,
     btn_diff_wrap: Rect,
+    /// Управление картинкой в шапке diff (нулевые, когда открыт текст).
+    img_zoom_label: Rect,
+    img_zoom_out: Rect,
+    img_zoom_in: Rect,
+    img_zoom_reset: Rect,
+    /// Покадровое управление анимированной картинкой.
+    img_frame_label: Rect,
+    img_prev: Rect,
+    img_play: Rect,
+    img_next: Rect,
     btn_open: Rect,
     btn_refresh: Rect,
     btn_settings: Rect,
@@ -444,6 +566,8 @@ pub struct App {
 
     hover: Hover,
     drag: Option<Drag>,
+    /// Последний клик по картинке: время и точка (для своего двойного клика).
+    img_click: Option<(Instant, i32, i32)>,
     tracking: bool,
     /// Открытое собственное контекстное меню.
     menu: Option<MenuState>,
@@ -548,6 +672,7 @@ impl App {
             bb_h: 0,
             hover: Hover::None,
             drag: None,
+            img_click: None,
             tracking: false,
             menu: None,
             cache_timer_on: false,
@@ -766,6 +891,7 @@ impl App {
         }
         self.diff = None;
         self.diff_img = None;
+        self.img_click = None;
         self.set_anim(false);
         self.diff_error = None;
         self.diff_loading = true;
@@ -795,6 +921,7 @@ impl App {
     /// чтобы сброс раскладки и подсветки не дублировался.
     fn apply_diff(&mut self, res: Result<git::Diff, String>) {
         self.diff_loading = false;
+        self.img_click = None;
         self.diff_heights.clear();
         self.diff_offsets.clear();
         self.clear_minimap_cache();
@@ -835,6 +962,7 @@ impl App {
     fn clear_diff(&mut self) {
         self.diff_sel = None;
         self.diff_anchor = None;
+        self.img_click = None;
         self.find_reset();
         if self.diff.is_none()
             && self.diff_img.is_none()
@@ -908,7 +1036,8 @@ impl App {
     }
 
     fn sync_anim(&mut self) {
-        let on = self.diff_img.as_ref().is_some_and(ImageDiffView::animated);
+        // На паузе таймер не нужен: кадры листаются вручную.
+        let on = self.diff_img.as_ref().is_some_and(ImageDiffView::playing);
         self.set_anim(on);
     }
 
@@ -1270,6 +1399,34 @@ impl App {
             self.s(20.0),
         );
 
+        // Управление картинкой занимает место кнопки переноса и тянется влево.
+        // Для анимированного GIF справа добавляется покадровая группа.
+        let image_open = self.diff_img.is_some();
+        let img_anim = self.diff_img.as_ref().is_some_and(|i| i.animated());
+        let img_y = btn_diff_close.y;
+        let img_h = self.s(20.0);
+        let img_right = btn_diff_close.x - self.s(6.0);
+        let mut img_frame_label = Rect::new(0, 0, 0, 0);
+        let mut img_prev = Rect::new(0, 0, 0, 0);
+        let mut img_play = Rect::new(0, 0, 0, 0);
+        let mut img_next = Rect::new(0, 0, 0, 0);
+        let mut zoom_anchor = img_right;
+        if image_open && img_anim {
+            img_next = Rect::new(img_right - self.s(20.0), img_y, self.s(20.0), img_h);
+            img_play = Rect::new(img_next.x - self.s(2.0) - self.s(24.0), img_y, self.s(24.0), img_h);
+            img_prev = Rect::new(img_play.x - self.s(2.0) - self.s(20.0), img_y, self.s(20.0), img_h);
+            img_frame_label =
+                Rect::new(img_prev.x - self.s(4.0) - self.s(66.0), img_y, self.s(66.0), img_h);
+            zoom_anchor = img_frame_label.x - self.s(4.0);
+        }
+        let img_zoom_reset = Rect::new(zoom_anchor - self.s(32.0), img_y, self.s(32.0), img_h);
+        let img_zoom_in =
+            Rect::new(img_zoom_reset.x - self.s(2.0) - self.s(20.0), img_y, self.s(20.0), img_h);
+        let img_zoom_out =
+            Rect::new(img_zoom_in.x - self.s(2.0) - self.s(20.0), img_y, self.s(20.0), img_h);
+        let img_zoom_label =
+            Rect::new(img_zoom_out.x - self.s(4.0) - self.s(36.0), img_y, self.s(36.0), img_h);
+
         let empty_open = Rect::new(
             self.cw / 2 - self.s(80.0),
             self.ch / 2 - self.s(70.0) + self.s(114.0),
@@ -1293,6 +1450,14 @@ impl App {
             split_diff,
             btn_diff_close,
             btn_diff_wrap,
+            img_zoom_label,
+            img_zoom_out,
+            img_zoom_in,
+            img_zoom_reset,
+            img_frame_label,
+            img_prev,
+            img_play,
+            img_next,
             btn_open,
             btn_refresh,
             btn_settings,
@@ -1524,6 +1689,234 @@ impl App {
         self.diff_scroll_target = target;
     }
 
+    /// Область самого рисунка внутри стороны превью (над ней — подпись).
+    fn image_pic_area(&self, area: Rect) -> Rect {
+        let label_h = self.s(22.0);
+        Rect::new(area.x, area.y + label_h, area.w, (area.h - label_h).max(0))
+    }
+
+    /// Прямоугольники сторон превью: рядом, если панель широкая, иначе
+    /// друг под другом. Общая раскладка для отрисовки и попаданий мыши.
+    fn image_areas(&self, inner: Rect, n: usize) -> Vec<Rect> {
+        let gap = self.s(14.0);
+        if n == 2 {
+            if inner.w >= self.s(460.0) {
+                let cw = (inner.w - gap) / 2;
+                vec![
+                    Rect::new(inner.x, inner.y, cw, inner.h),
+                    Rect::new(inner.x + cw + gap, inner.y, (inner.w - cw - gap).max(0), inner.h),
+                ]
+            } else {
+                let ch = (inner.h - gap) / 2;
+                vec![
+                    Rect::new(inner.x, inner.y, inner.w, ch),
+                    Rect::new(inner.x, inner.y + ch + gap, inner.w, (inner.h - ch - gap).max(0)),
+                ]
+            }
+        } else {
+            vec![inner]
+        }
+    }
+
+    /// Общий масштаб «вписать»: относительные размеры версий сохраняются.
+    fn image_fit(&self, sides: &[ImageSide], areas: &[Rect]) -> f32 {
+        let mut fit = f32::INFINITY;
+        for (side, area) in sides.iter().zip(areas) {
+            if let Some(v) = side.view {
+                let ia = self.image_pic_area(*area);
+                if ia.w > 0 && ia.h > 0 && v.w > 0 && v.h > 0 {
+                    fit = fit
+                        .min(ia.w as f32 / v.w as f32)
+                        .min(ia.h as f32 / v.h as f32);
+                }
+            }
+        }
+        if !fit.is_finite() || fit <= 0.0 {
+            return 1.0;
+        }
+        // Крошечные иконки не раздуваем до мыла.
+        fit.min(3.0)
+    }
+
+    /// Предел панорамы в базовых пикселях: обе версии должны оставаться в
+    /// своих областях (по более тесной оси).
+    fn image_pan_limit(
+        &self,
+        sides: &[ImageSide],
+        areas: &[Rect],
+        fit: f32,
+        zoom: f32,
+    ) -> (f32, f32) {
+        let z = zoom.max(0.01);
+        let mut lx = f32::INFINITY;
+        let mut ly = f32::INFINITY;
+        for (side, area) in sides.iter().zip(areas) {
+            let Some(v) = side.view else { continue };
+            let ia = self.image_pic_area(*area);
+            let sw = v.w as f32 * fit * z;
+            let sh = v.h as f32 * fit * z;
+            lx = lx.min(((sw - ia.w as f32) / 2.0).max(0.0) / z);
+            ly = ly.min(((sh - ia.h as f32) / 2.0).max(0.0) / z);
+        }
+        if !lx.is_finite() {
+            lx = 0.0;
+        }
+        if !ly.is_finite() {
+            ly = 0.0;
+        }
+        (lx, ly)
+    }
+
+    /// Раскладка картинки для текущего тела diff: стороны, области и «вписать».
+    fn image_layout(&self, body: Rect) -> Option<(Vec<ImageSide<'_>>, Vec<Rect>, f32)> {
+        let img = self.diff_img.as_ref()?;
+        let inner = body.inset(self.s(14.0));
+        if inner.w <= 0 || inner.h <= 0 {
+            return None;
+        }
+        let sides = image_sides(img);
+        if sides.is_empty() {
+            return None;
+        }
+        let areas = self.image_areas(inner, sides.len());
+        let fit = self.image_fit(&sides, &areas);
+        Some((sides, areas, fit))
+    }
+
+    /// Подогнать сохранённые зум/панораму под текущую раскладку.
+    fn image_clamp_state(&mut self, body: Rect) {
+        let fit;
+        let zoom;
+        let pan_x;
+        let pan_y;
+        let lx;
+        let ly;
+        {
+            let Some(img) = self.diff_img.as_ref() else { return };
+            let inner = body.inset(self.s(14.0));
+            if inner.w <= 0 || inner.h <= 0 {
+                return;
+            }
+            let sides = image_sides(img);
+            if sides.is_empty() {
+                return;
+            }
+            let areas = self.image_areas(inner, sides.len());
+            fit = self.image_fit(&sides, &areas);
+            zoom = img.zoom.clamp(1.0, IMG_ZOOM_MAX);
+            pan_x = img.pan_x;
+            pan_y = img.pan_y;
+            let (a, b) = self.image_pan_limit(&sides, &areas, fit, zoom);
+            lx = a;
+            ly = b;
+        }
+        if let Some(v) = self.diff_img.as_mut() {
+            v.zoom = zoom;
+            if zoom <= 1.0001 {
+                v.pan_x = 0.0;
+                v.pan_y = 0.0;
+            } else {
+                v.pan_x = pan_x.clamp(-lx, lx);
+                v.pan_y = pan_y.clamp(-ly, ly);
+            }
+        }
+    }
+
+    /// Зум вокруг курсора: точка под мышью остаётся на месте.
+    fn image_zoom_at(&mut self, x: i32, y: i32, factor: f32) {
+        let g = self.geom();
+        if self.diff_img.is_none() {
+            return;
+        }
+        let zoom;
+        let pan_x;
+        let pan_y;
+        let lx;
+        let ly;
+        let qx;
+        let qy;
+        {
+            let Some((sides, areas, fit)) = self.image_layout(g.diff_body) else { return };
+            let Some(area) = areas
+                .iter()
+                .find(|a| self.image_pic_area(**a).contains(x, y))
+                .copied()
+            else {
+                return;
+            };
+            let ia = self.image_pic_area(area);
+            qx = (x - (ia.x + ia.w / 2)) as f32;
+            qy = (y - (ia.y + ia.h / 2)) as f32;
+            let Some(img) = self.diff_img.as_ref() else { return };
+            zoom = (img.zoom * factor).clamp(1.0, IMG_ZOOM_MAX);
+            pan_x = img.pan_x;
+            pan_y = img.pan_y;
+            let (a, b) = self.image_pan_limit(&sides, &areas, fit, zoom);
+            lx = a;
+            ly = b;
+        }
+        let old = self.diff_img.as_ref().map(|v| v.zoom).unwrap_or(1.0).max(0.01);
+        let mut npx = qx / zoom - qx / old + pan_x;
+        let mut npy = qy / zoom - qy / old + pan_y;
+        if zoom <= 1.0001 {
+            npx = 0.0;
+            npy = 0.0;
+        } else {
+            npx = npx.clamp(-lx, lx);
+            npy = npy.clamp(-ly, ly);
+        }
+        if let Some(v) = self.diff_img.as_mut() {
+            v.zoom = zoom;
+            v.pan_x = npx;
+            v.pan_y = npy;
+        }
+        self.invalidate();
+    }
+
+    /// Клавиатурный зум — вокруг центра первой картинки.
+    fn image_zoom_step(&mut self, factor: f32) {
+        let g = self.geom();
+        let Some((_, areas, _)) = self.image_layout(g.diff_body) else { return };
+        let Some(area) = areas.first().copied() else { return };
+        let ia = self.image_pic_area(area);
+        self.image_zoom_at(ia.x + ia.w / 2, ia.y + ia.h / 2, factor);
+    }
+
+    fn image_zoom_reset(&mut self) {
+        if let Some(v) = self.diff_img.as_mut() {
+            v.zoom = 1.0;
+            v.pan_x = 0.0;
+            v.pan_y = 0.0;
+        }
+        self.invalidate();
+    }
+
+    /// Пауза/плей анимации GIF с текущего кадра.
+    fn image_toggle_pause(&mut self) {
+        let now = Instant::now();
+        let Some(img) = self.diff_img.as_mut() else { return };
+        if !img.animated() {
+            return;
+        }
+        if img.paused {
+            img.play(now);
+        } else {
+            img.paused = true;
+        }
+        self.sync_anim();
+        self.invalidate();
+    }
+
+    /// Ручной шаг по кадрам: ставит анимацию на паузу.
+    fn image_step_frame(&mut self, delta: i64) {
+        let now = Instant::now();
+        let changed = self.diff_img.as_mut().is_some_and(|img| img.step(delta, now));
+        if changed {
+            self.sync_anim();
+            self.invalidate();
+        }
+    }
+
     fn hit_test(&self, x: i32, y: i32) -> Hover {
         let g = self.geom();
         if g.btn_close.contains(x, y) {
@@ -1561,8 +1954,31 @@ impl App {
             if self.diff_path.is_some() && g.btn_diff_close.contains(x, y) {
                 return Hover::BtnDiffClose;
             }
-            if self.diff_path.is_some() && g.btn_diff_wrap.contains(x, y) {
+            if self.diff_path.is_some()
+                && self.diff_img.is_none()
+                && g.btn_diff_wrap.contains(x, y)
+            {
                 return Hover::BtnDiffWrap;
+            }
+            if self.diff_path.is_some() && self.diff_img.is_some() {
+                if g.img_zoom_out.contains(x, y) {
+                    return Hover::BtnImgZoomOut;
+                }
+                if g.img_zoom_in.contains(x, y) {
+                    return Hover::BtnImgZoomIn;
+                }
+                if g.img_zoom_reset.contains(x, y) {
+                    return Hover::BtnImgReset;
+                }
+                if g.img_prev.contains(x, y) {
+                    return Hover::BtnImgPrev;
+                }
+                if g.img_play.contains(x, y) {
+                    return Hover::BtnImgPlay;
+                }
+                if g.img_next.contains(x, y) {
+                    return Hover::BtnImgNext;
+                }
             }
             if g.diff_find.h > 0 && g.diff_find_close.contains(x, y) {
                 return Hover::BtnFindClose;
@@ -1600,6 +2016,14 @@ impl App {
                     );
                     if zone.contains(x, y) {
                         return Hover::ThumbDiff;
+                    }
+                }
+                // По увеличенной картинке таскаем панораму.
+                if self.diff_img.as_ref().is_some_and(|v| v.zoom > 1.0001) {
+                    if let Some((_, areas, _)) = self.image_layout(g.diff_body) {
+                        if areas.iter().any(|a| self.image_pic_area(*a).contains(x, y)) {
+                            return Hover::ImgPan;
+                        }
                     }
                 }
                 return Hover::None;
@@ -2838,9 +3262,13 @@ impl App {
         let hh = g.diff_head.h;
         let top_h = self.s(22.0);
         let has_file = self.diff_path.is_some();
-        // Статистика и имя файла не должны заезжать под кнопку переноса.
+        // Статистика и имя файла не должны заезжать под кнопки шапки.
         let right = if has_file {
-            g.btn_diff_wrap.x - self.s(8.0)
+            if self.diff_img.is_some() {
+                g.img_zoom_label.x - self.s(8.0)
+            } else {
+                g.btn_diff_wrap.x - self.s(8.0)
+            }
         } else {
             g.btn_diff_close.x - self.s(12.0)
         };
@@ -2948,7 +3376,7 @@ impl App {
 
         // Переключатель переноса строк: активный режим без переноса подсвечен,
         // иконка показывает текущее поведение (стрелка переноса или вправо).
-        if has_file {
+        if has_file && self.diff_img.is_none() {
             let enabled = self.diff_img.is_none();
             let wrap_hot = enabled && self.hover == Hover::BtnDiffWrap;
             if wrap_hot || (!self.wrap && enabled) {
@@ -2980,6 +3408,10 @@ impl App {
                 p.line((cx + 6) as f32, (cy - 2) as f32, (cx + 3) as f32, (cy + 1) as f32, lw, ic);
                 p.line((cx - 6) as f32, (cy + 3) as f32, (cx + 3) as f32, (cy + 3) as f32, lw, ic);
             }
+        }
+
+        if has_file && self.diff_img.is_some() {
+            self.draw_diff_image_controls(p, g);
         }
 
         if g.diff_find.h > 0 {
@@ -3358,41 +3790,114 @@ impl App {
         }
     }
 
+    /// Управление картинкой в шапке diff: «−», процент, «+», сброс, а для GIF —
+    /// кадры и пауза. Рисуется вместо кнопки переноса строк.
+    fn draw_diff_image_controls(&self, p: &mut Painter, g: &Geom) {
+        let Some(img) = &self.diff_img else { return };
+        let rad = self.s(4.0) as f32;
+        let center = |r: Rect| (r.x + r.w / 2, r.y + r.h / 2);
+
+        // Уменьшить.
+        if self.hover == Hover::BtnImgZoomOut {
+            p.round(g.img_zoom_out, rad, BTN_HOVER);
+        }
+        let (cx, cy) = center(g.img_zoom_out);
+        let col = if self.hover == Hover::BtnImgZoomOut { TEXT } else { TEXT_DIM };
+        let d = self.s(4.0);
+        p.line((cx - d) as f32, cy as f32, (cx + d) as f32, cy as f32, 1.3, col);
+
+        // Увеличить.
+        if self.hover == Hover::BtnImgZoomIn {
+            p.round(g.img_zoom_in, rad, BTN_HOVER);
+        }
+        let (cx, cy) = center(g.img_zoom_in);
+        let col = if self.hover == Hover::BtnImgZoomIn { TEXT } else { TEXT_DIM };
+        p.line((cx - d) as f32, cy as f32, (cx + d) as f32, cy as f32, 1.3, col);
+        p.line(cx as f32, (cy - d) as f32, cx as f32, (cy + d) as f32, 1.3, col);
+
+        // Сброс к «вписать» (1.0).
+        if self.hover == Hover::BtnImgReset {
+            p.round(g.img_zoom_reset, rad, BTN_HOVER);
+        }
+        p.text(
+            "1:1",
+            g.img_zoom_reset,
+            if self.hover == Hover::BtnImgReset || img.zoom > 1.0001 {
+                TEXT
+            } else {
+                TEXT_DIM
+            },
+            self.fonts.small,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        p.text(
+            &format!("{}%", (img.zoom * 100.0).round() as i32),
+            g.img_zoom_label,
+            if img.zoom > 1.0001 { TEXT } else { TEXT_DIM },
+            self.fonts.small,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+
+        if !img.animated() {
+            return;
+        }
+        if let Some((n, total)) = img.frame_info() {
+            p.text(
+                &format!("кадр {}/{}", n, total),
+                g.img_frame_label,
+                TEXT_FAINT,
+                self.fonts.small,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
+
+        // Предыдущий / следующий кадр.
+        for (r, hot, left) in [
+            (g.img_prev, self.hover == Hover::BtnImgPrev, true),
+            (g.img_next, self.hover == Hover::BtnImgNext, false),
+        ] {
+            if hot {
+                p.round(r, rad, BTN_HOVER);
+            }
+            let (cx, cy) = center(r);
+            let c = if hot { TEXT } else { TEXT_DIM };
+            let t = self.s(4.0);
+            let w = self.s(3.0);
+            let (a, b) = if left { (cx + w, cx - w) } else { (cx - w, cx + w) };
+            p.line(a as f32, (cy - t) as f32, b as f32, cy as f32, 1.3, c);
+            p.line(b as f32, cy as f32, a as f32, (cy + t) as f32, 1.3, c);
+        }
+
+        // Пауза/плей.
+        let hot = self.hover == Hover::BtnImgPlay;
+        if hot {
+            p.round(g.img_play, rad, BTN_HOVER);
+        }
+        let (cx, cy) = center(g.img_play);
+        let c = if hot { TEXT } else { TEXT_DIM };
+        let t = self.s(4.0);
+        let w = self.s(3.0);
+        if img.paused {
+            p.line((cx - w) as f32, (cy - t) as f32, (cx + w) as f32, cy as f32, 1.3, c);
+            p.line((cx + w) as f32, cy as f32, (cx - w) as f32, (cy + t) as f32, 1.3, c);
+        } else {
+            p.line((cx - w) as f32, (cy - t) as f32, (cx - w) as f32, (cy + t) as f32, 1.6, c);
+            p.line((cx + w - 1) as f32, (cy - t) as f32, (cx + w - 1) as f32, (cy + t) as f32, 1.6, c);
+        }
+    }
+
     /// Превью файла-картинки: «было» и «стало» рядом (или одно, если версия
     /// одна). Обе картинки масштабируются одинаково, чтобы было видно, если
-    /// размер изменился.
-    fn draw_diff_image(&self, p: &mut Painter, body: Rect) {
+    /// размер изменился. Зум/панорама общие для обеих версий.
+    fn draw_diff_image(&mut self, p: &mut Painter, body: Rect) {
+        self.image_clamp_state(body);
         let Some(img) = &self.diff_img else { return };
         let inner = body.inset(self.s(14.0));
         if inner.w <= 0 || inner.h <= 0 {
             return;
         }
 
-        struct Side<'a> {
-            label: &'a str,
-            view: Option<&'a ImageView>,
-            err: Option<&'a str>,
-        }
-
-        let mut items: Vec<Side> = Vec::new();
-        if img.unchanged && img.new.is_some() {
-            items.push(Side { label: "без изменений", view: img.new.as_ref(), err: None });
-        } else {
-            if img.old.is_some() || img.old_error.is_some() {
-                items.push(Side {
-                    label: "было",
-                    view: img.old.as_ref(),
-                    err: img.old_error.as_deref(),
-                });
-            }
-            if img.new.is_some() || img.new_error.is_some() {
-                items.push(Side {
-                    label: "стало",
-                    view: img.new.as_ref(),
-                    err: img.new_error.as_deref(),
-                });
-            }
-        }
+        let items = image_sides(img);
         if items.is_empty() {
             p.text(
                 "Не удалось показать изображение",
@@ -3403,30 +3908,9 @@ impl App {
             );
             return;
         }
-
-        let gap = self.s(14.0);
-        let areas: Vec<Rect> = if items.len() == 2 {
-            // Рядом — когда панель достаточно широкая, иначе друг под другом.
-            if inner.w >= self.s(460.0) {
-                let cw = (inner.w - gap) / 2;
-                vec![
-                    Rect::new(inner.x, inner.y, cw, inner.h),
-                    Rect::new(inner.x + cw + gap, inner.y, (inner.w - cw - gap).max(0), inner.h),
-                ]
-            } else {
-                let ch = (inner.h - gap) / 2;
-                vec![
-                    Rect::new(inner.x, inner.y, inner.w, ch),
-                    Rect::new(inner.x, inner.y + ch + gap, inner.w, (inner.h - ch - gap).max(0)),
-                ]
-            }
-        } else {
-            vec![inner]
-        };
+        let areas = self.image_areas(inner, items.len());
 
         let label_h = self.s(22.0);
-        let pic_area = |a: Rect| Rect::new(a.x, a.y + label_h, a.w, (a.h - label_h).max(0));
-
         for (item, area) in items.iter().zip(&areas) {
             p.text(
                 item.label,
@@ -3458,34 +3942,26 @@ impl App {
         }
 
         // Общий масштаб: относительные размеры версий должны сохраняться.
-        let mut scale = f32::INFINITY;
-        for (item, area) in items.iter().zip(&areas) {
-            if let Some(v) = item.view {
-                let ia = pic_area(*area);
-                if ia.w > 0 && ia.h > 0 && v.w > 0 && v.h > 0 {
-                    scale = scale
-                        .min(ia.w as f32 / v.w as f32)
-                        .min(ia.h as f32 / v.h as f32);
-                }
-            }
-        }
-        if !scale.is_finite() || scale <= 0.0 {
-            scale = 1.0;
-        }
-        // Крошечные иконки не раздуваем до мыла.
-        scale = scale.min(3.0);
+        let fit = self.image_fit(&items, &areas);
+        let zoom = img.zoom.clamp(1.0, IMG_ZOOM_MAX);
+        let pan_x = img.pan_x * zoom;
+        let pan_y = img.pan_y * zoom;
 
         for (item, area) in items.iter().zip(&areas) {
-            let ia = pic_area(*area);
+            let ia = self.image_pic_area(*area);
             match item.view {
                 Some(v) => {
-                    let dw = (v.w as f32 * scale).max(1.0);
-                    let dh = (v.h as f32 * scale).max(1.0);
-                    let x = ia.x + ((ia.w as f32 - dw) / 2.0).round() as i32;
-                    let y = ia.y + ((ia.h as f32 - dh) / 2.0).round() as i32;
+                    let dw = (v.w as f32 * fit * zoom).max(1.0);
+                    let dh = (v.h as f32 * fit * zoom).max(1.0);
+                    let x = ia.x + ((ia.w as f32 - dw) / 2.0).round() as i32 + pan_x.round() as i32;
+                    let y = ia.y + ((ia.h as f32 - dh) / 2.0).round() as i32 + pan_y.round() as i32;
                     let r = Rect::new(x, y, dw.round() as i32, dh.round() as i32);
+                    // Каждая версия живёт в своей области: при увеличении они не
+                    // должны наезжать друг на друга.
+                    let saved = p.clip(ia);
                     p.image(r, v.bmp());
                     p.round_stroke(r, self.s(2.0) as f32, 1.0, LINE);
+                    p.unclip(saved);
                 }
                 None => {
                     p.round(ia, self.s(4.0) as f32, tint(PANEL_2, LINE, 0.3));
@@ -3497,7 +3973,7 @@ impl App {
             if item.view.is_some() {
                 continue;
             }
-            let ia = pic_area(*area).inset(self.s(12.0));
+            let ia = self.image_pic_area(*area).inset(self.s(12.0));
             let (msg, col) = match item.err {
                 Some(e) => (e, RED),
                 None => ("нет версии", TEXT_FAINT),
@@ -3820,7 +4296,7 @@ impl App {
         if id == TIMER_ANIM {
             let now = Instant::now();
             let changed = self.diff_img.as_mut().is_some_and(|img| img.tick(now));
-            if !self.diff_img.as_ref().is_some_and(ImageDiffView::animated) {
+            if !self.diff_img.as_ref().is_some_and(ImageDiffView::playing) {
                 self.set_anim(false);
             }
             if changed {
@@ -3900,6 +4376,9 @@ impl App {
             self.diff_anchor = None;
         }
         let hit = self.hit_test(x, y);
+        if hit != Hover::ImgPan {
+            self.img_click = None;
+        }
         match hit {
             Hover::BtnOpen | Hover::EmptyOpen => self.open_folder_dialog(),
             Hover::BtnRefresh => self.reload(),
@@ -3923,6 +4402,42 @@ impl App {
             Hover::Row(i) => self.select(i),
             Hover::BtnDiffClose => self.clear_diff(),
             Hover::BtnDiffWrap => self.toggle_diff_wrap(),
+            Hover::BtnImgZoomOut => self.image_zoom_step(1.0 / IMG_ZOOM_STEP),
+            Hover::BtnImgZoomIn => self.image_zoom_step(IMG_ZOOM_STEP),
+            Hover::BtnImgReset => self.image_zoom_reset(),
+            Hover::BtnImgPrev => self.image_step_frame(-1),
+            Hover::BtnImgNext => self.image_step_frame(1),
+            Hover::BtnImgPlay => self.image_toggle_pause(),
+            Hover::ImgPan => {
+                let now = Instant::now();
+                let dbl = self.img_click.is_some_and(|(t, px, py)| {
+                    now.duration_since(t) <= IMG_DBL_CLICK
+                        && (x - px).abs() <= self.s(4.0)
+                        && (y - py).abs() <= self.s(4.0)
+                });
+                if dbl {
+                    // Двойной клик — сброс к «вписать».
+                    self.img_click = None;
+                    self.drag = None;
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                    self.image_zoom_reset();
+                } else {
+                    self.img_click = Some((now, x, y));
+                    if let Some(v) = &self.diff_img {
+                        self.drag = Some(Drag::ImagePan {
+                            grab_x: x,
+                            grab_y: y,
+                            pan_x: v.pan_x,
+                            pan_y: v.pan_y,
+                        });
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
+                    }
+                }
+            }
             Hover::BtnFindClose => self.close_find(),
             Hover::FindPrev => self.find_step(false),
             Hover::FindNext => self.find_step(true),
@@ -4075,6 +4590,16 @@ impl App {
                     }
                 }
                 Drag::MiniDiff => self.mini_scroll_to(y, &g),
+                Drag::ImagePan { grab_x, grab_y, pan_x, pan_y } => {
+                    let zoom = self.diff_img.as_ref().map(|v| v.zoom).unwrap_or(1.0).max(0.01);
+                    if let Some((sides, areas, fit)) = self.image_layout(g.diff_body) {
+                        let (lx, ly) = self.image_pan_limit(&sides, &areas, fit, zoom);
+                        if let Some(v) = self.diff_img.as_mut() {
+                            v.pan_x = (pan_x + (x - grab_x) as f32 / zoom).clamp(-lx, lx);
+                            v.pan_y = (pan_y + (y - grab_y) as f32 / zoom).clamp(-ly, ly);
+                        }
+                    }
+                }
                 Drag::SelectDiff => {
                     if let Some(a) = self.diff_anchor {
                         let body = g.diff_body;
@@ -4153,6 +4678,23 @@ impl App {
         let overlay = self.tooltip.is_some() || self.menu.is_some();
         self.clear_tooltip();
         let g = self.geom();
+        // Колесо над картинкой меняет общий зум вокруг курсора.
+        if self.diff_img.is_some() && g.diff_body.contains(x, y) {
+            let over = self.image_layout(g.diff_body).is_some_and(|(_, areas, _)| {
+                areas
+                    .iter()
+                    .any(|a| self.image_pic_area(*a).contains(x, y))
+            });
+            if over {
+                let factor = if delta >= 0 {
+                    IMG_ZOOM_STEP
+                } else {
+                    1.0 / IMG_ZOOM_STEP
+                };
+                self.image_zoom_at(x, y, factor);
+                return;
+            }
+        }
         let step = self.row_h() * 3.0 * (delta as f32 / 120.0);
         let mut panel: Option<Rect> = None;
         let mut animated = false;
@@ -4660,6 +5202,36 @@ impl App {
             self.copy_diff_selection();
             return;
         }
+        // Картинки: зум и покадровое управление с клавиатуры.
+        if self.diff_img.is_some() && !ctrl {
+            match vk {
+                VK_OEM_PLUS | VK_ADD => {
+                    self.image_zoom_step(IMG_ZOOM_STEP);
+                    return;
+                }
+                VK_OEM_MINUS | VK_SUBTRACT => {
+                    self.image_zoom_step(1.0 / IMG_ZOOM_STEP);
+                    return;
+                }
+                VK_0 | VK_NUMPAD0 => {
+                    self.image_zoom_reset();
+                    return;
+                }
+                VK_SPACE => {
+                    self.image_toggle_pause();
+                    return;
+                }
+                VK_OEM_COMMA | VK_OEM_4 => {
+                    self.image_step_frame(-1);
+                    return;
+                }
+                VK_OEM_PERIOD | VK_OEM_6 => {
+                    self.image_step_frame(1);
+                    return;
+                }
+                _ => {}
+            }
+        }
         let n = self.commits.len();
         match vk {
             VK_F5 => self.reload(),
@@ -4736,12 +5308,19 @@ impl App {
             | Hover::BtnClose
             | Hover::BtnDiffClose
             | Hover::BtnDiffWrap
+            | Hover::BtnImgZoomOut
+            | Hover::BtnImgZoomIn
+            | Hover::BtnImgReset
+            | Hover::BtnImgPrev
+            | Hover::BtnImgPlay
+            | Hover::BtnImgNext
             | Hover::BtnFindClose
             | Hover::FindPrev
             | Hover::FindNext
             | Hover::EmptyOpen
             | Hover::FileRow(_)
             | Hover::MiniDiff
+            | Hover::ImgPan
             | Hover::Row(_) => IDC_HAND,
             _ => IDC_ARROW,
         }
