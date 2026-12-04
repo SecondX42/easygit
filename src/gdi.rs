@@ -221,6 +221,58 @@ impl Painter {
         }
     }
 
+    /// Фрагмент текста в точной позиции, без переноса и вертикального
+    /// выравнивания. Ширина обрезает фрагмент по доступной области.
+    pub fn text_at(
+        &mut self,
+        s: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        argb: u32,
+        font: HFONT,
+    ) {
+        if s.is_empty() || w <= 0 || h <= 0 {
+            return;
+        }
+        self.to_gdi();
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            SelectObject(self.hdc, HGDIOBJ(font.0));
+            SetTextColor(self.hdc, cref(argb));
+            let mut rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            DrawTextW(
+                self.hdc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut rc,
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+
+    /// Ширина текста в пикселях (без «+1», как в `text_width`).
+    pub fn measure(&mut self, s: &str, font: HFONT) -> i32 {
+        self.to_gdi();
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        if wide.is_empty() {
+            return 0;
+        }
+        unsafe {
+            SelectObject(self.hdc, HGDIOBJ(font.0));
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            DrawTextW(
+                self.hdc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut rc,
+                DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX,
+            );
+            rc.right - rc.left
+        }
+    }
+
     pub fn text_width(&mut self, s: &str, font: HFONT) -> i32 {
         self.to_gdi();
         let wide: Vec<u16> = s.encode_utf16().collect();

@@ -24,6 +24,19 @@ pub const RED: u32 = 0xFFE4737F;
 pub const CLOSE_HOVER: u32 = 0xFFC42B1C;
 pub const YELLOW: u32 = 0xFFDFC078;
 
+// Подсветка синтаксиса в diff. Намеренно спокойная палитра, чтобы цветной код
+// не перебивал зелёный/красный фон добавленных и удалённых строк.
+pub const SYN_KEYWORD: u32 = 0xFFC678DD;
+pub const SYN_TYPE: u32 = 0xFFE5C07B;
+pub const SYN_STRING: u32 = 0xFF98C379;
+pub const SYN_NUMBER: u32 = 0xFFD19A66;
+pub const SYN_COMMENT: u32 = 0xFF7F8794;
+pub const SYN_FUNC: u32 = 0xFF61AFEF;
+pub const SYN_ATTR: u32 = 0xFF56B6C2;
+pub const SYN_TAG: u32 = 0xFFE06C75;
+pub const SYN_OPERATOR: u32 = 0xFFABB2BF;
+pub const SYN_VAR: u32 = 0xFFE6B673;
+
 pub const SCROLL_THUMB: u32 = 0xFF39424F;
 pub const SCROLL_THUMB_HOVER: u32 = 0xFF4B5566;
 

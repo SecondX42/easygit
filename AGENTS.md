@@ -27,6 +27,7 @@ tools\make-demo.ps1           :: демо-репозиторий в %TEMP%\easyg
 | `src/gdi.rs` | `Painter`: GDI+ для фигур с AA, GDI для текста (ClearType), клип, шрифты |
 | `src/git.rs` | вызовы `git.exe` и разбор вывода (UTF-8, запасной cp1251) |
 | `src/graph.rs` | раскладка графа по дорожкам (`lane`/`above`/`below`/`pass`) |
+| `src/highlight.rs` | подсветка синтаксиса: язык по расширению, построчный лексер с состоянием |
 | `src/theme.rs` | палитра и метрики (логические px) |
 | `src/util.rs` | время/склонения, `%APPDATA%\EasyGit` конфиг |
 | `src/win32.rs` | FFI-объявления; **новые Win32-функции добавлять сюда** |

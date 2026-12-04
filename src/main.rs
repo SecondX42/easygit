@@ -4,6 +4,7 @@ mod app;
 mod gdi;
 mod git;
 mod graph;
+mod highlight;
 mod theme;
 mod util;
 mod win32;

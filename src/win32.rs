@@ -558,6 +558,6 @@ pub fn ptr_lit(id: usize) -> LPCWSTR {
 
 /// COLORREF (0x00BBGGRR) из ARGB (0xAARRGGBB)
 pub fn cref(argb: u32) -> u32 {
-    // ARGB 0xAARRGGBB -> COLORREF 0x00RRGGBB (R/B не меняются местами).
-    argb & 0x00FF_FFFF
+    // В COLORREF порядок байт обратный: 0x00BBGGRR.
+    ((argb & 0x0000_00FF) << 16) | (argb & 0x0000_FF00) | ((argb >> 16) & 0x0000_00FF)
 }

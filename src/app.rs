@@ -3,6 +3,7 @@
 use crate::gdi::*;
 use crate::git::{self, ChipKind, Commit, DiffKind, RefKind};
 use crate::graph;
+use crate::highlight::{self, Lang, Syn};
 use crate::theme::*;
 use crate::util;
 use crate::win32::*;
@@ -75,6 +76,16 @@ enum Drag {
     ThumbMain { grab_y: i32, scroll0: f32, thumb_h: i32 },
     ThumbDiff { grab_y: i32, scroll0: f32, thumb_h: i32 },
     MiniDiff,
+}
+
+/// Один окрашенный фрагмент diff-строки в координатах текстовой области.
+#[derive(Clone, Copy)]
+struct DiffRun {
+    start: u32,
+    end: u32,
+    syn: Syn,
+    x: i32,
+    y: i32,
 }
 
 /// Один кадр: GDI+ Bitmap поверх собственного BGRA-буфера.
@@ -268,6 +279,11 @@ pub struct App {
     diff_w: f32,
     diff_heights: Vec<i32>,
     diff_heights_w: i32,
+    /// Раскладка подсвеченных фрагментов: плоский список + диапазоны по строкам.
+    diff_runs: Vec<DiffRun>,
+    diff_line_runs: Vec<(u32, u32)>,
+    diff_layout_gen: u64,
+    diff_layout_dpi: u32,
     diff_gen: u64,
     /// Прокрутить к первой правке после загрузки diff (файл показан целиком).
     diff_jump: bool,
@@ -334,6 +350,10 @@ impl App {
             diff_w: 0.0,
             diff_heights: Vec::new(),
             diff_heights_w: 0,
+            diff_runs: Vec::new(),
+            diff_line_runs: Vec::new(),
+            diff_layout_gen: 0,
+            diff_layout_dpi: 0,
             diff_gen: 0,
             diff_jump: false,
             dpi,
@@ -554,6 +574,8 @@ impl App {
         self.diff_jump = false;
         self.diff_heights.clear();
         self.diff_heights_w = 0;
+        self.diff_runs.clear();
+        self.diff_line_runs.clear();
         self.diff_gen += 1;
         let gen = self.diff_gen;
         self.spawn_job(move || {
@@ -583,6 +605,8 @@ impl App {
         self.diff_jump = false;
         self.diff_heights.clear();
         self.diff_heights_w = 0;
+        self.diff_runs.clear();
+        self.diff_line_runs.clear();
         self.diff_gen += 1;
         self.invalidate();
     }
@@ -706,6 +730,8 @@ impl App {
                     self.diff_loading = false;
                     self.diff_heights.clear();
                     self.diff_heights_w = 0;
+                    self.diff_runs.clear();
+                    self.diff_line_runs.clear();
                     match res {
                         Ok(mut d) => {
                             self.diff_error = None;
@@ -1910,32 +1936,75 @@ impl App {
         total_h as f32
     }
 
-    fn ensure_diff_heights(&mut self, p: &mut Painter, text_w: i32) {
-        if text_w <= 0 {
-            self.diff_heights.clear();
-            self.diff_heights_w = text_w;
-            return;
-        }
+    /// Разложить diff на визуальные строки с учётом подсветки синтаксиса.
+    /// Высоты и позиции фрагментов считаются один раз на (diff, ширина, DPI) и
+    /// используются и для отрисовки, и для прокрутки/миникарты.
+    fn ensure_diff_layout(&mut self, p: &mut Painter, text_w: i32) {
         let n = self.diff.as_ref().map(|d| d.lines.len()).unwrap_or(0);
-        if self.diff_heights_w == text_w && self.diff_heights.len() == n {
+        if self.diff_layout_gen == self.diff_gen
+            && self.diff_layout_dpi == self.dpi
+            && self.diff_heights_w == text_w
+            && self.diff_heights.len() == n
+            && self.diff_line_runs.len() == n
+        {
             return;
         }
-        let font = self.fonts.mono_small;
-        let min_h = self.s(16.0);
-        let flags = DT_WORDBREAK | DT_NOPREFIX;
-        let mut hs = Vec::with_capacity(n);
+        self.diff_heights.clear();
+        self.diff_heights_w = text_w;
+        self.diff_runs.clear();
+        self.diff_line_runs.clear();
+        self.diff_layout_gen = self.diff_gen;
+        self.diff_layout_dpi = self.dpi;
+        if text_w <= 0 {
+            return;
+        }
+        let lang = self
+            .diff_path
+            .as_deref()
+            .map(highlight::lang_for)
+            .unwrap_or(Lang::None);
+        // Consolas моноширинный: одной мерки хватает, дальше всё считается в
+        // «клетках» без вызовов GDI на каждое слово.
+        let cw = (p.measure("0000000000", self.fonts.mono_small) / 10).max(1);
+        let line_h = self.s(16.0).max(1);
+
+        let mut old_state = highlight::State::Normal;
+        let mut new_state = highlight::State::Normal;
+        let mut runs: Vec<DiffRun> = Vec::new();
+        let mut heights = Vec::with_capacity(n);
+        let mut line_runs = Vec::with_capacity(n);
+
         if let Some(d) = &self.diff {
             for line in &d.lines {
-                let h = if line.text.is_empty() {
-                    0
-                } else {
-                    p.text_height(&line.text, font, text_w, flags)
+                let first = runs.len() as u32;
+                let wraps = match line.kind {
+                    DiffKind::Add | DiffKind::Del | DiffKind::Ctx
+                        if lang != Lang::None =>
+                    {
+                        let spans = match line.kind {
+                            DiffKind::Del => highlight::lex(lang, &line.text, &mut old_state),
+                            DiffKind::Add => highlight::lex(lang, &line.text, &mut new_state),
+                            _ => {
+                                // Контекст одинаков в обеих версиях.
+                                let mut st = new_state;
+                                let spans = highlight::lex(lang, &line.text, &mut st);
+                                old_state = st;
+                                new_state = st;
+                                spans
+                            }
+                        };
+                        wrap_diff_line(&line.text, &spans, text_w, line_h, cw, &mut runs)
+                    }
+                    _ => wrap_diff_line(&line.text, &[], text_w, line_h, cw, &mut runs),
                 };
-                hs.push(h.max(min_h));
+                heights.push(wraps * line_h);
+                line_runs.push((first, runs.len() as u32 - first));
             }
         }
-        self.diff_heights = hs;
-        self.diff_heights_w = text_w;
+
+        self.diff_heights = heights;
+        self.diff_line_runs = line_runs;
+        self.diff_runs = runs;
     }
 
     fn draw_diff(&mut self, p: &mut Painter, g: &Geom) {
@@ -2106,7 +2175,7 @@ impl App {
             - if reserve { self.s(34.0) } else { self.s(18.0) }
             - text_x)
             .max(0);
-        self.ensure_diff_heights(p, text_w);
+        self.ensure_diff_layout(p, text_w);
         let mini = self.mini_rect(body);
         let content = self.diff_content_h();
         let maxs = (content - body.h as f32).max(0.0);
@@ -2150,14 +2219,22 @@ impl App {
                 if let Some(bg) = bg {
                     p.fill(Rect::new(body.x, rr.y, body.w, rr.h), bg);
                 }
+                let (rs, rn) = self.diff_line_runs.get(i).copied().unwrap_or((0, 0));
+                let runs = &self.diff_runs[rs as usize..(rs + rn) as usize];
                 if line.kind == DiffKind::Hunk || line.kind == DiffKind::Meta {
-                    p.text(
-                        &line.text,
-                        Rect::new(text_x, rr.y, text_w, rr.h),
-                        fg,
-                        self.fonts.mono_small,
-                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
-                    );
+                    for run in runs {
+                        draw_run(
+                            p,
+                            &line.text,
+                            run,
+                            text_x,
+                            rr.y,
+                            text_w,
+                            first_h,
+                            fg,
+                            self.fonts.mono_small,
+                        );
+                    }
                 } else {
                     let nh = first_h.min(rr.h);
                     // Одна колонка номеров: у удалённых строк — старая нумерация,
@@ -2186,13 +2263,20 @@ impl App {
                         self.fonts.mono_small,
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
                     );
-                    p.text(
-                        &line.text,
-                        Rect::new(text_x, rr.y, text_w, rr.h),
-                        fg,
-                        self.fonts.mono_small,
-                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
-                    );
+                    for run in runs {
+                        let color = if run.syn == Syn::Plain { fg } else { syn_color(run.syn) };
+                        draw_run(
+                            p,
+                            &line.text,
+                            run,
+                            text_x,
+                            rr.y,
+                            text_w,
+                            first_h,
+                            color,
+                            self.fonts.mono_small,
+                        );
+                    }
                 }
             }
             y += h;
@@ -2899,5 +2983,272 @@ impl App {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Подсветка: цвета и раскладка строк
+// ---------------------------------------------------------------------------
+
+fn syn_color(syn: Syn) -> u32 {
+    match syn {
+        Syn::Plain => TEXT_DIM,
+        Syn::Keyword => SYN_KEYWORD,
+        Syn::Type => SYN_TYPE,
+        Syn::String => SYN_STRING,
+        Syn::Number => SYN_NUMBER,
+        Syn::Comment => SYN_COMMENT,
+        Syn::Func => SYN_FUNC,
+        Syn::Attr => SYN_ATTR,
+        Syn::Tag => SYN_TAG,
+        Syn::Operator => SYN_OPERATOR,
+        Syn::Var => SYN_VAR,
+    }
+}
+
+fn draw_run(
+    p: &mut Painter,
+    text: &str,
+    run: &DiffRun,
+    text_x: i32,
+    line_y: i32,
+    text_w: i32,
+    line_h: i32,
+    color: u32,
+    font: HFONT,
+) {
+    let a = (run.start as usize).min(text.len());
+    let b = (run.end as usize).min(text.len());
+    if a >= b {
+        return;
+    }
+    let x = text_x + run.x;
+    let y = line_y + run.y;
+    let w = text_w - run.x;
+    if w <= 0 {
+        return;
+    }
+    let raw = &text[a..b];
+    // Табы раскрываем сами: иначе GDI считает их позиции иначе, чем раскладка.
+    if raw.contains('\t') {
+        let expanded = raw.replace('\t', "    ");
+        p.text_at(&expanded, x, y, w, line_h, color, font);
+    } else {
+        p.text_at(raw, x, y, w, line_h, color, font);
+    }
+}
+
+fn is_space(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+/// Ширина символа в «клетках» моноширинного шрифта.
+fn char_cells(c: char) -> i32 {
+    let u = c as u32;
+    if c == '\t' {
+        return 4;
+    }
+    if c.is_ascii() {
+        return 1;
+    }
+    // Комбинирующие и нулевой ширины.
+    if matches!(
+        u,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x200B..=0x200F
+            | 0xFEFF
+    ) {
+        return 0;
+    }
+    if (0x1100..=0x115F).contains(&u)
+        || (0x2E80..=0xA4CF).contains(&u)
+        || (0xAC00..=0xD7A3).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u)
+        || (0xFE30..=0xFE4F).contains(&u)
+        || (0xFF00..=0xFF60).contains(&u)
+        || (0xFFE0..=0xFFE6).contains(&u)
+        || (0x1F300..=0x1FAFF).contains(&u)
+        || (0x20000..=0x3FFFD).contains(&u)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn cells_width(s: &str, cw: i32) -> i32 {
+    s.chars().map(|c| char_cells(c) * cw).sum()
+}
+
+/// Разложить строку diff на окрашенные фрагменты с переносом по словам.
+/// Возвращает число визуальных строк.
+fn wrap_diff_line(
+    text: &str,
+    spans: &[highlight::Span],
+    max_w: i32,
+    line_h: i32,
+    cw: i32,
+    out: &mut Vec<DiffRun>,
+) -> i32 {
+    let len = text.len();
+    if len == 0 {
+        return 1;
+    }
+    let max_w = max_w.max(cw);
+    let b = text.as_bytes();
+
+    // Кусочки, покрывающие строку целиком; промежутки — обычный текст.
+    let mut pieces: Vec<(usize, usize, Syn)> = Vec::with_capacity(spans.len() + 1);
+    let mut cur = 0usize;
+    for sp in spans {
+        let s = (sp.start as usize).min(len);
+        let e = (sp.end as usize).min(len);
+        if e <= s || s < cur {
+            continue;
+        }
+        if s > cur {
+            pieces.push((cur, s, Syn::Plain));
+        }
+        pieces.push((s, e, sp.syn));
+        cur = e;
+    }
+    if cur < len {
+        pieces.push((cur, len, Syn::Plain));
+    }
+    if pieces.is_empty() {
+        return 1;
+    }
+
+    let mut x = 0i32;
+    let mut y = 0i32;
+    let mut wraps = 1i32;
+    let mut pi = 0usize;
+    let mut u = 0usize;
+
+    while u < len {
+        let unit_start = u;
+        let mut j = u;
+        if is_space(b[j]) {
+            while j < len && is_space(b[j]) {
+                j += 1;
+            }
+        } else {
+            while j < len && !is_space(b[j]) {
+                j += 1;
+            }
+            while j < len && is_space(b[j]) {
+                j += 1;
+            }
+        }
+        let unit_end = j;
+        u = j;
+
+        let mut content_end = unit_end;
+        while content_end > unit_start && is_space(b[content_end - 1]) {
+            content_end -= 1;
+        }
+        // Единица из одних пробелов: только сдвигаем курсор.
+        if content_end == unit_start {
+            let w = cells_width(&text[unit_start..unit_end], cw);
+            if x < max_w {
+                out.push(DiffRun {
+                    start: unit_start as u32,
+                    end: unit_end as u32,
+                    syn: Syn::Plain,
+                    x,
+                    y,
+                });
+            }
+            x += w;
+            continue;
+        }
+
+        let uw = cells_width(&text[unit_start..content_end], cw);
+        if x > 0 && x + uw > max_w {
+            x = 0;
+            y += line_h;
+            wraps += 1;
+        }
+
+        let mut pos = unit_start;
+        while pos < content_end {
+            while pi < pieces.len() && pieces[pi].1 <= pos {
+                pi += 1;
+            }
+            if pi >= pieces.len() {
+                break;
+            }
+            let seg_end = pieces[pi].1.min(content_end);
+            if seg_end <= pos {
+                pi += 1;
+                continue;
+            }
+            let syn = pieces[pi].2;
+            let mut k = pos;
+            while k < seg_end {
+                let ch = text[k..].chars().next().unwrap();
+                let ch_w = char_cells(ch) * cw;
+                if x > 0 && x + ch_w > max_w {
+                    x = 0;
+                    y += line_h;
+                    wraps += 1;
+                }
+                // Непрерывный кусок того же цвета на одной визуальной строке.
+                let run_start = k;
+                let run_x = x;
+                let mut kk = k;
+                let mut xx = x;
+                while kk < seg_end {
+                    let c2 = text[kk..].chars().next().unwrap();
+                    let w2 = char_cells(c2) * cw;
+                    if xx > 0 && xx + w2 > max_w {
+                        break;
+                    }
+                    xx += w2;
+                    kk += c2.len_utf8();
+                }
+                if kk == run_start {
+                    kk = run_start + ch.len_utf8();
+                    xx = x + ch_w;
+                }
+                out.push(DiffRun {
+                    start: run_start as u32,
+                    end: kk as u32,
+                    syn,
+                    x: run_x,
+                    y,
+                });
+                x = xx;
+                k = kk;
+            }
+            pos = seg_end;
+            if pos < content_end && x >= max_w {
+                x = 0;
+                y += line_h;
+                wraps += 1;
+            }
+        }
+
+        // Хвостовые пробелы не переносим: они невидимы, но разделяют слова.
+        if content_end < unit_end {
+            let w = cells_width(&text[content_end..unit_end], cw);
+            if x < max_w {
+                out.push(DiffRun {
+                    start: content_end as u32,
+                    end: unit_end as u32,
+                    syn: Syn::Plain,
+                    x,
+                    y,
+                });
+                x += w;
+            }
+        }
+    }
+
+    wraps
 }
 
