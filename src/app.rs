@@ -2557,16 +2557,17 @@ impl App {
 
         let info_right = (stats_left - self.s(8.0)).max(pane.x + pad);
         if let Some(path) = &self.diff_path {
-            // Название файла — обычным шрифтом, полный путь — мельче и темнее.
+            // Имя файла — крупно и ярко (как акцент в проводнике), полный
+            // путь под ним — мелким приглушённым шрифтом, как раньше.
             let name = file_name(path);
             p.text(
                 &name,
                 Rect::new(pane.x + pad, g.diff_head.y + self.s(1.0), (info_right - pane.x - pad).max(0), top_h),
                 TEXT,
-                self.fonts.ui,
+                self.fonts.h1,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            let path_y = g.diff_head.y + self.s(20.0);
+            let path_y = g.diff_head.y + self.s(23.0);
             p.text(
                 path,
                 Rect::new(
