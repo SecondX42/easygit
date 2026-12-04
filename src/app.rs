@@ -19,6 +19,7 @@ const TIMER_TOOLTIP: usize = 1;
 const TIMER_ANIM: usize = 2;
 const TIMER_CACHE: usize = 3;
 const TIMER_CARET: usize = 4;
+const TIMER_SCROLL: usize = 5;
 /// Задержка перед показом тела коммита (мс).
 const TOOLTIP_DELAY: UINT = 700;
 /// Период анимации GIF: кадры обычно 50–100 мс, 25 мс достаточно точно.
@@ -27,6 +28,12 @@ const ANIM_TICK: UINT = 25;
 const CACHE_TICK: UINT = 10_000;
 /// Мигание каретки поиска (мс).
 const CARET_TICK: UINT = 530;
+/// Период плавной прокрутки (~60 кадров/с).
+const SCROLL_TICK: UINT = 15;
+/// Доля оставшегося расстояния, которую прокрутка проходит за один такт.
+const SCROLL_EASE: f32 = 0.35;
+/// Ближе этого (логические px) прокрутка считается завершённой.
+const SCROLL_SNAP: f32 = 0.6;
 
 /// Команды контекстного меню.
 const CTX_COPY: u32 = 1;
@@ -322,6 +329,8 @@ pub struct App {
     error: Option<String>,
 
     scroll: f32,
+    /// Куда прокрутка едет: колесо и клавиши меняют цель, таймер — текущую.
+    scroll_target: f32,
     file_rects: Vec<Rect>,
     /// Полная высота выбранной строки вместе с раскрытым блоком (файлы и тело).
     expanded_h: f32,
@@ -337,6 +346,8 @@ pub struct App {
     diff_path: Option<String>,
     diff_loading: bool,
     diff_scroll: f32,
+    /// Цель плавной прокрутки diff (см. `scroll_target`).
+    diff_scroll_target: f32,
     /// Перенос длинных строк в diff. false — горизонтальная прокрутка.
     wrap: bool,
     /// Подсветка синтаксиса в diff (настройка).
@@ -446,6 +457,7 @@ impl App {
             gen: 0,
             error: None,
             scroll: 0.0,
+            scroll_target: 0.0,
             file_rects: Vec::new(),
             expanded_h: 0.0,
             diff: None,
@@ -456,6 +468,7 @@ impl App {
             diff_path: None,
             diff_loading: false,
             diff_scroll: 0.0,
+            diff_scroll_target: 0.0,
             wrap: settings.wrap,
             syntax: settings.syntax,
             minimap: settings.minimap,
@@ -609,6 +622,7 @@ impl App {
         self.detail_cache.clear();
         self.clear_diff();
         self.scroll = 0.0;
+        self.scroll_target = 0.0;
         self.spawn_job(move || match git::open(&root) {
             Ok(repo) => {
                 let refs = git::refs(&repo.root).unwrap_or_default();
@@ -710,6 +724,7 @@ impl App {
         self.diff_error = None;
         self.diff_loading = true;
         self.diff_scroll = 0.0;
+        self.diff_scroll_target = 0.0;
         self.diff_hscroll = 0;
         self.diff_content_w = 0;
         self.diff_jump = false;
@@ -759,6 +774,7 @@ impl App {
         }
         self.sync_anim();
         self.diff_scroll = 0.0;
+        self.diff_scroll_target = 0.0;
         self.diff_hscroll = 0;
         self.diff_jump = self.diff_img.is_none() && self.diff.is_some();
         self.invalidate();
@@ -785,6 +801,7 @@ impl App {
         self.diff_path = None;
         self.diff_loading = false;
         self.diff_scroll = 0.0;
+        self.diff_scroll_target = 0.0;
         self.diff_hscroll = 0;
         self.diff_content_w = 0;
         self.diff_jump = false;
@@ -996,18 +1013,68 @@ impl App {
         let view_h = self.geom().list.h;
         let m = self.max_scroll(view_h.max(0));
         self.scroll = self.scroll.clamp(0.0, m);
+        self.scroll_target = self.scroll_target.clamp(0.0, m);
+    }
+
+    /// Плавно подвести текущую прокрутку к цели. Вызывается таймером, пока
+    /// позиции не совпадут, — колесо и клавиши только двигают цель.
+    fn animate_scroll(&mut self) {
+        let ds = self.scroll_target - self.scroll;
+        let dd = self.diff_scroll_target - self.diff_scroll;
+        let mut moving = false;
+        if ds.abs() > SCROLL_SNAP {
+            self.scroll += ds * SCROLL_EASE;
+            moving = true;
+        } else {
+            self.scroll = self.scroll_target;
+        }
+        if dd.abs() > SCROLL_SNAP {
+            self.diff_scroll += dd * SCROLL_EASE;
+            moving = true;
+        } else {
+            self.diff_scroll = self.diff_scroll_target;
+        }
+        if !moving {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_SCROLL);
+            }
+        }
+        self.invalidate();
+    }
+
+    fn start_scroll_anim(&mut self) {
+        if (self.scroll - self.scroll_target).abs() > SCROLL_SNAP
+            || (self.diff_scroll - self.diff_scroll_target).abs() > SCROLL_SNAP
+        {
+            unsafe {
+                SetTimer(self.hwnd, TIMER_SCROLL, SCROLL_TICK, std::ptr::null());
+            }
+        }
+    }
+
+    /// Остановить плавную прокрутку там, где она сейчас: перетаскивание
+    /// бегунка и выделение текста не должны воевать с анимацией.
+    fn stop_scroll_anim(&mut self) {
+        self.scroll_target = self.scroll;
+        self.diff_scroll_target = self.diff_scroll;
+        unsafe {
+            KillTimer(self.hwnd, TIMER_SCROLL);
+        }
     }
 
     fn ensure_visible(&mut self) {
         let view_h = self.geom().list.h.max(0);
         let top = self.sel as f32 * self.row_h();
         let bottom = top + self.row_h();
-        if top < self.scroll {
-            self.scroll = top;
-        } else if bottom > self.scroll + view_h as f32 {
-            self.scroll = bottom - view_h as f32;
+        let mut target = self.scroll_target;
+        if top < target {
+            target = top;
+        } else if bottom > target + view_h as f32 {
+            target = bottom - view_h as f32;
         }
+        self.scroll_target = target;
         self.clamp_scroll();
+        self.start_scroll_anim();
     }
 
     fn select(&mut self, i: usize) {
@@ -1361,7 +1428,10 @@ impl App {
         let content = self.diff_content_h();
         let maxs = (content - g.diff_body.h as f32).max(0.0);
         let ratio = ((y - mm.y) as f32 / mm.h.max(1) as f32).clamp(0.0, 1.0);
-        self.diff_scroll = (ratio * content - g.diff_body.h as f32 * 0.5).clamp(0.0, maxs);
+        let target = (ratio * content - g.diff_body.h as f32 * 0.5).clamp(0.0, maxs);
+        // Миникарту таскают мышью — здесь важнее отзывчивость, чем плавность.
+        self.diff_scroll = target;
+        self.diff_scroll_target = target;
     }
 
     fn hit_test(&self, x: i32, y: i32) -> Hover {
@@ -2177,6 +2247,9 @@ impl App {
         if self.scroll > maxs {
             self.scroll = maxs;
         }
+        if self.scroll_target > maxs {
+            self.scroll_target = maxs;
+        }
         if let Some((track, thumb)) = self.scrollbar(list, content, self.scroll) {
             p.round(track, self.s(3.0) as f32, mix(SCROLL_THUMB, PANEL_2, 0.5));
             let hot = self.hover == Hover::ThumbMain;
@@ -2850,6 +2923,9 @@ impl App {
         if self.diff_scroll > maxs {
             self.diff_scroll = maxs;
         }
+        if self.diff_scroll_target > maxs {
+            self.diff_scroll_target = maxs;
+        }
         // После загрузки прыгаем к первой правке: файл показан целиком, и начало
         // файла далеко не всегда то место, ради которого его открыли.
         if self.diff_jump && !(self.find_open && !self.find_matches.is_empty()) {
@@ -2865,6 +2941,7 @@ impl App {
                 }
             }
             self.diff_scroll = (target - body.h as f32 * 0.15).clamp(0.0, maxs);
+            self.diff_scroll_target = self.diff_scroll;
             self.diff_jump = false;
         }
 
@@ -3464,8 +3541,12 @@ impl App {
         self.invalidate();
     }
 
-    /// Сработал таймер: анимация GIF или длительное наведение на коммит.
+    /// Сработал таймер: плавная прокрутка, анимация GIF или длительное наведение.
     pub fn on_timer(&mut self, id: usize) {
+        if id == TIMER_SCROLL {
+            self.animate_scroll();
+            return;
+        }
         if id == TIMER_CARET {
             if !self.find_open {
                 self.set_caret_timer(false);
@@ -3536,6 +3617,7 @@ impl App {
             return;
         }
         self.clear_tooltip();
+        self.stop_scroll_anim();
         let g = self.geom();
         // Клик вне строк diff снимает выделение (контекстное меню сюда не идёт).
         // Панель поиска — исключение: работа с ней не трогает выделение строк.
@@ -3718,6 +3800,7 @@ impl App {
                         let maxs = (content - g.list.h as f32).max(0.0);
                         let dy = (y - grab_y) as f32;
                         self.scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
+                        self.scroll_target = self.scroll;
                     }
                 }
                 Drag::ThumbDiff { grab_y, scroll0, thumb_h } => {
@@ -3727,6 +3810,7 @@ impl App {
                         let maxs = (content - g.diff_body.h as f32).max(0.0);
                         let dy = (y - grab_y) as f32;
                         self.diff_scroll = (scroll0 + dy * maxs / range).clamp(0.0, maxs);
+                        self.diff_scroll_target = self.diff_scroll;
                     }
                 }
                 Drag::ThumbDiffH { grab_x, scroll0, thumb_w } => {
@@ -3825,11 +3909,13 @@ impl App {
                 self.diff_hscroll = (self.diff_hscroll - dx).clamp(0, max);
             } else {
                 let max = (self.diff_content_h() - g.diff_body.h as f32).max(0.0);
-                self.diff_scroll = (self.diff_scroll - step).clamp(0.0, max);
+                self.diff_scroll_target = (self.diff_scroll_target - step).clamp(0.0, max);
+                self.start_scroll_anim();
             }
         } else if g.list.contains(x, y) || g.center.contains(x, y) {
             let max = self.max_scroll(g.list.h);
-            self.scroll = (self.scroll - step).clamp(0.0, max);
+            self.scroll_target = (self.scroll_target - step).clamp(0.0, max);
+            self.start_scroll_anim();
         }
         self.invalidate();
     }
@@ -4022,8 +4108,9 @@ impl App {
         }
         let h = self.diff_heights[line] as f32;
         let maxs = (self.diff_content_h() - body.h as f32).max(0.0);
-        self.diff_scroll = (off + h * 0.5 - body.h as f32 * 0.5).clamp(0.0, maxs);
+        self.diff_scroll_target = (off + h * 0.5 - body.h as f32 * 0.5).clamp(0.0, maxs);
         self.diff_jump = false;
+        self.start_scroll_anim();
     }
 
     /// Выделение в поле поиска: (начало, конец) в байтах запроса.
