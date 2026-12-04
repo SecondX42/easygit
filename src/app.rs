@@ -2264,7 +2264,16 @@ impl App {
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
                     );
                     for run in runs {
-                        let color = if run.syn == Syn::Plain { fg } else { syn_color(run.syn) };
+                        // Git-изменения показываем только фоном: обычный текст
+                        // остаётся нейтральным, цвет даёт лишь подсветка.
+                        let color = if run.syn == Syn::Plain {
+                            match line.kind {
+                                DiffKind::Add | DiffKind::Del => TEXT_DIM,
+                                _ => fg,
+                            }
+                        } else {
+                            syn_color(run.syn)
+                        };
                         draw_run(
                             p,
                             &line.text,
