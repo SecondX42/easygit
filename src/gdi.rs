@@ -192,6 +192,19 @@ impl Painter {
         }
     }
 
+    /// Нарисовать GDI+ Bitmap, вписанный в прямоугольник (с сохранением пропорций
+    /// размер уже вычислен вызывающим). Bitmap создаётся из BGRA-буфера.
+    pub fn image(&mut self, r: Rect, bmp: *mut c_void) {
+        if r.w <= 0 || r.h <= 0 || bmp.is_null() {
+            return;
+        }
+        let g = self.g();
+        unsafe {
+            GdipSetInterpolationMode(g, INTERPOLATION_HQ_BICUBIC);
+            GdipDrawImageRectI(g, bmp, r.x, r.y, r.w, r.h);
+        }
+    }
+
     /// Возвращает высоту нарисованного/измеренного текста.
     pub fn text(&mut self, s: &str, r: Rect, argb: u32, font: HFONT, flags: u32) -> i32 {
         self.to_gdi();

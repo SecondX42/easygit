@@ -1,8 +1,15 @@
 //! Работа с git: всё через штатный `git.exe` (никаких библиотек).
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+
+use crate::win32::{
+    BitmapData, GpRect, SHCreateMemStream, GdipBitmapLockBits, GdipBitmapUnlockBits,
+    GdipCreateBitmapFromStream, GdipDisposeImage, GdipGetImageHeight, GdipGetImageWidth,
+    IMAGE_LOCK_READ, PIXELFORMAT_32BPP_ARGB,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -96,6 +103,33 @@ pub struct Diff {
     pub added: i64,
     pub removed: i64,
     pub truncated: bool,
+    /// Для файлов-картинок: декодированные превью вместо текстового diff.
+    pub image: Option<ImageDiff>,
+}
+
+/// Уменьшенная копия одной версии картинки: BGRA (32bpp ARGB), готовый к показу.
+#[derive(Clone)]
+pub struct ImagePreview {
+    /// Исходные размеры файла.
+    pub src_w: u32,
+    pub src_h: u32,
+    /// Размеры превью (не больше `IMAGE_PREVIEW_MAX` по длинной стороне).
+    pub w: u32,
+    pub h: u32,
+    /// Размер blob-а в байтах.
+    pub bytes: u64,
+    pub pixels: Vec<u8>,
+}
+
+/// Картинка в diff: до и после. `*_error` — файл есть, но не декодировался.
+#[derive(Clone, Default)]
+pub struct ImageDiff {
+    pub old: Option<ImagePreview>,
+    pub new: Option<ImagePreview>,
+    pub old_error: Option<String>,
+    pub new_error: Option<String>,
+    /// Содержимое не изменилось (например, переименование).
+    pub unchanged: bool,
 }
 
 fn run(dir: Option<&str>, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -414,6 +448,196 @@ fn blob_size(root: &str, spec: &str) -> Option<u64> {
     decode(&out).trim().parse().ok()
 }
 
+/// Форматы, которые умеет декодировать GDI+.
+const IMAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "bmp", "ico", "tif", "tiff"];
+/// Больше этого blob не читаем даже ради превью.
+const IMAGE_MAX_BYTES: u64 = 24 * 1024 * 1024;
+/// Ограничение исходного растра: 25 Мп ≈ 100 МБ в BGRA — уже перебор.
+const IMAGE_MAX_PIXELS: u64 = 25_000_000;
+/// Длинная сторона превью: панель diff всё равно уже, а память экономится.
+const IMAGE_PREVIEW_MAX: u32 = 1100;
+
+pub fn is_image(path: &str) -> bool {
+    path.rsplit('.')
+        .next()
+        .map(|ext| IMAGE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
+}
+
+/// Картинки показываем превью, а не текстовым diff: `git show` для бинарника
+/// бесполезен. Ищем обе версии — добавленный/удалённый файл даст только одну.
+fn image_diff(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Diff {
+    let new_spec = format!("{hash}:{path}");
+    let old_spec = format!(
+        "{hash}^:{}",
+        old_path.filter(|p| *p != path).unwrap_or(path)
+    );
+    let old = image_blob(root, &old_spec);
+    let new = image_blob(root, &new_spec);
+
+    let mut img = ImageDiff {
+        old_error: old.as_ref().and_then(|r| r.as_ref().err().cloned()),
+        new_error: new.as_ref().and_then(|r| r.as_ref().err().cloned()),
+        old: old.and_then(|r| r.ok()),
+        new: new.and_then(|r| r.ok()),
+        unchanged: false,
+    };
+    img.unchanged = match (&img.old, &img.new) {
+        (Some(a), Some(b)) => {
+            a.src_w == b.src_w && a.src_h == b.src_h && a.pixels == b.pixels
+        }
+        _ => false,
+    };
+    if img.old.is_none() && img.new.is_none() && img.old_error.is_none() && img.new_error.is_none() {
+        img.new_error = Some("Не удалось прочитать изображение".into());
+    }
+
+    Diff { image: Some(img), ..Diff::default() }
+}
+
+/// `None` — версии нет; `Some(Err)` — есть, но не читается/не декодируется.
+fn image_blob(root: &str, spec: &str) -> Option<Result<ImagePreview, String>> {
+    let size = blob_size(root, spec)?;
+    if size > IMAGE_MAX_BYTES {
+        return Some(Err(format!(
+            "Файл слишком велик для предпросмотра ({})",
+            crate::util::human_size(size)
+        )));
+    }
+    let bytes = match run(Some(root), &["cat-file", "blob", spec]) {
+        Ok(b) => b,
+        Err(_) => return Some(Err("Не удалось прочитать файл".into())),
+    };
+    Some(decode_image(&bytes))
+}
+
+unsafe fn stream_release(stream: *mut c_void) {
+    if stream.is_null() {
+        return;
+    }
+    // IUnknown::Release — третий слот vtable.
+    let vtbl = *(stream as *const *const *const c_void);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        std::mem::transmute(*vtbl.add(2));
+    release(stream);
+}
+
+/// Декодирует blob средствами GDI+ и уменьшает до `IMAGE_PREVIEW_MAX`.
+fn decode_image(bytes: &[u8]) -> Result<ImagePreview, String> {
+    if bytes.is_empty() {
+        return Err("Пустой файл".into());
+    }
+    unsafe {
+        let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
+        if stream.is_null() {
+            return Err("Не удалось открыть поток изображения".into());
+        }
+        let mut src: *mut c_void = std::ptr::null_mut();
+        if GdipCreateBitmapFromStream(stream, &mut src) != 0 || src.is_null() {
+            stream_release(stream);
+            return Err("Формат изображения не поддерживается".into());
+        }
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        GdipGetImageWidth(src, &mut src_w);
+        GdipGetImageHeight(src, &mut src_h);
+        if src_w == 0 || src_h == 0 || src_w as u64 * src_h as u64 > IMAGE_MAX_PIXELS {
+            GdipDisposeImage(src);
+            stream_release(stream);
+            return Err("Слишком большое изображение".into());
+        }
+
+        let rect = GpRect { x: 0, y: 0, width: src_w as i32, height: src_h as i32 };
+        let mut data = BitmapData::default();
+        let lock = GdipBitmapLockBits(
+            src,
+            &rect,
+            IMAGE_LOCK_READ,
+            PIXELFORMAT_32BPP_ARGB,
+            &mut data,
+        );
+        if lock != 0 || data.scan0.is_null() {
+            GdipDisposeImage(src);
+            stream_release(stream);
+            return Err("Не удалось прочитать пиксели".into());
+        }
+
+        let (w, h) = preview_dims(src_w, src_h);
+        let pixels = scale_bgra(data.scan0, src_w as usize, src_h as usize, data.stride, w, h);
+        GdipBitmapUnlockBits(src, &mut data);
+        GdipDisposeImage(src);
+        stream_release(stream);
+
+        Ok(ImagePreview {
+            src_w,
+            src_h,
+            w: w as u32,
+            h: h as u32,
+            bytes: bytes.len() as u64,
+            pixels,
+        })
+    }
+}
+
+fn preview_dims(w: u32, h: u32) -> (usize, usize) {
+    let longest = w.max(h) as f32;
+    if longest <= IMAGE_PREVIEW_MAX as f32 {
+        return (w as usize, h as usize);
+    }
+    let k = IMAGE_PREVIEW_MAX as f32 / longest;
+    (
+        ((w as f32 * k).round() as usize).max(1),
+        ((h as f32 * k).round() as usize).max(1),
+    )
+}
+
+/// Уменьшение BGRA с усреднением (до 4×4 выборок на пиксель). Без внешних
+/// крейтов и без промежуточного полноразмерного Vec.
+fn scale_bgra(src: *const u8, sw: usize, sh: usize, stride: i32, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 4];
+    let abs_stride = stride.unsigned_abs() as usize;
+    let flip = stride < 0;
+    let x_scale = sw as f32 / dw as f32;
+    let y_scale = sh as f32 / dh as f32;
+    for dy in 0..dh {
+        let y0 = dy as f32 * y_scale;
+        let y1 = (dy + 1) as f32 * y_scale;
+        let ny = ((y1 - y0).ceil() as usize).clamp(1, 4);
+        for dx in 0..dw {
+            let x0 = dx as f32 * x_scale;
+            let x1 = (dx + 1) as f32 * x_scale;
+            let nx = ((x1 - x0).ceil() as usize).clamp(1, 4);
+            let (mut b, mut g, mut r, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for sy in 0..ny {
+                let fy = y0 + (y1 - y0) * (sy as f32 + 0.5) / ny as f32;
+                let row = (fy as usize).min(sh - 1);
+                let row = if flip { sh - 1 - row } else { row };
+                for sx in 0..nx {
+                    let fx = x0 + (x1 - x0) * (sx as f32 + 0.5) / nx as f32;
+                    let col = (fx as usize).min(sw - 1);
+                    let off = row * abs_stride + col * 4;
+                    // Строки буфера GDI+ валидны на время блокировки.
+                    let (pb, pg, pr, pa) = unsafe {
+                        let p = src.add(off);
+                        (p.read(), p.add(1).read(), p.add(2).read(), p.add(3).read())
+                    };
+                    b += pb as u32;
+                    g += pg as u32;
+                    r += pr as u32;
+                    a += pa as u32;
+                }
+            }
+            let n = (nx * ny) as u32;
+            let o = (dy * dw + dx) * 4;
+            out[o] = (b / n) as u8;
+            out[o + 1] = (g / n) as u8;
+            out[o + 2] = (r / n) as u8;
+            out[o + 3] = (a / n) as u8;
+        }
+    }
+    out
+}
+
 /// Unified-diff одного файла в коммите. Для переименований передаём и старый
 /// путь: pathspec по новому имени не всегда находит пару для `-M`.
 ///
@@ -421,6 +645,9 @@ fn blob_size(root: &str, spec: &str) -> Option<u64> {
 /// так в панели виден весь файл, а изменения лишь подсвечены. Для больших
 /// файлов откатываемся к обычным трём строкам контекста.
 pub fn diff(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Result<Diff, String> {
+    if is_image(path) {
+        return Ok(image_diff(root, hash, path, old_path));
+    }
     let full = blob_size(root, &format!("{hash}:{path}"))
         .map(|n| n <= FULL_FILE_MAX)
         .unwrap_or(true);

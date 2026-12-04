@@ -269,6 +269,9 @@ pub const SMOOTHING_ANTIALIAS: i32 = 4;
 pub const PIXELOFFSET_HALF: i32 = 4;
 pub const FLUSH_SYNC: i32 = 1; // FlushIntentionSync
 pub const UNIT_PIXEL: i32 = 2;
+pub const PIXELFORMAT_32BPP_ARGB: i32 = 0x0026_200A;
+pub const IMAGE_LOCK_READ: u32 = 1; // ImageLockModeRead
+pub const INTERPOLATION_HQ_BICUBIC: i32 = 7;
 
 #[repr(C)]
 pub struct GdiplusStartupInput {
@@ -276,6 +279,40 @@ pub struct GdiplusStartupInput {
     pub DebugEventCallback: *const c_void,
     pub SuppressBackgroundThread: BOOL,
     pub SuppressExternalCodecs: BOOL,
+}
+
+/// GDI+ `Rect` (INT x4) — область для `GdipBitmapLockBits`.
+#[repr(C)]
+#[derive(Default)]
+pub struct GpRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// GDI+ `BitmapData` — результат `GdipBitmapLockBits`.
+#[repr(C)]
+pub struct BitmapData {
+    pub width: u32,
+    pub height: u32,
+    pub stride: i32,
+    pub pixel_format: i32,
+    pub scan0: *mut u8,
+    pub reserved: usize,
+}
+
+impl Default for BitmapData {
+    fn default() -> BitmapData {
+        BitmapData {
+            width: 0,
+            height: 0,
+            stride: 0,
+            pixel_format: 0,
+            scan0: std::ptr::null_mut(),
+            reserved: 0,
+        }
+    }
 }
 
 #[link(name = "user32")]
@@ -442,6 +479,28 @@ extern "system" {
     pub fn GdipDeletePath(path: *mut c_void) -> i32;
     pub fn GdipResetClip(g: *mut c_void) -> i32;
     pub fn GdipSetClipRect(g: *mut c_void, x: f32, y: f32, w: f32, h: f32, mode: i32) -> i32;
+    pub fn GdipSetInterpolationMode(g: *mut c_void, mode: i32) -> i32;
+    pub fn GdipCreateBitmapFromStream(stream: *mut c_void, bitmap: *mut *mut c_void) -> i32;
+    pub fn GdipCreateBitmapFromScan0(
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: i32,
+        scan0: *mut u8,
+        bitmap: *mut *mut c_void,
+    ) -> i32;
+    pub fn GdipGetImageWidth(image: *mut c_void, width: *mut u32) -> i32;
+    pub fn GdipGetImageHeight(image: *mut c_void, height: *mut u32) -> i32;
+    pub fn GdipBitmapLockBits(
+        bitmap: *mut c_void,
+        rect: *const GpRect,
+        flags: u32,
+        format: i32,
+        data: *mut BitmapData,
+    ) -> i32;
+    pub fn GdipBitmapUnlockBits(bitmap: *mut c_void, data: *mut BitmapData) -> i32;
+    pub fn GdipDrawImageRectI(g: *mut c_void, image: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> i32;
+    pub fn GdipDisposeImage(image: *mut c_void) -> i32;
 }
 
 #[link(name = "dwmapi")]
@@ -456,6 +515,12 @@ extern "system" {
     pub fn DragAcceptFiles(hwnd: HWND, accept: BOOL);
     pub fn DragQueryFileW(drop: HDROP, index: UINT, file: LPWSTR, len: UINT) -> UINT;
     pub fn DragFinish(drop: HDROP);
+}
+
+#[link(name = "shlwapi")]
+extern "system" {
+    /// IStream поверх блока памяти — для `GdipCreateBitmapFromStream`.
+    pub fn SHCreateMemStream(data: *const u8, size: UINT) -> *mut c_void;
 }
 
 #[link(name = "ole32")]

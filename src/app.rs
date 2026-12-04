@@ -74,6 +74,94 @@ enum Drag {
     MiniDiff,
 }
 
+/// Готовая к рисованию картинка: GDI+ Bitmap поверх собственного BGRA-буфера.
+/// Буфер и Bitmap живут вместе: `GdipDisposeImage` вызывается раньше, чем
+/// освободится `pixels`.
+struct ImageView {
+    bmp: *mut c_void,
+    w: u32,
+    h: u32,
+    src_w: u32,
+    src_h: u32,
+    bytes: u64,
+    pixels: Vec<u8>,
+}
+
+impl ImageView {
+    fn new(p: git::ImagePreview) -> Result<ImageView, String> {
+        let (w, h) = (p.w, p.h);
+        let mut view = ImageView {
+            bmp: std::ptr::null_mut(),
+            w,
+            h,
+            src_w: p.src_w,
+            src_h: p.src_h,
+            bytes: p.bytes,
+            pixels: p.pixels,
+        };
+        unsafe {
+            let mut bmp: *mut c_void = std::ptr::null_mut();
+            let st = GdipCreateBitmapFromScan0(
+                w as i32,
+                h as i32,
+                (w * 4) as i32,
+                PIXELFORMAT_32BPP_ARGB,
+                view.pixels.as_mut_ptr(),
+                &mut bmp,
+            );
+            if st != 0 || bmp.is_null() {
+                return Err("Не удалось подготовить изображение".into());
+            }
+            view.bmp = bmp;
+        }
+        Ok(view)
+    }
+}
+
+impl Drop for ImageView {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.bmp.is_null() {
+                GdipDisposeImage(self.bmp);
+            }
+        }
+    }
+}
+
+/// Превью «до/после» для выбранного файла-картинки.
+struct ImageDiffView {
+    old: Option<ImageView>,
+    new: Option<ImageView>,
+    old_error: Option<String>,
+    new_error: Option<String>,
+    unchanged: bool,
+}
+
+impl ImageDiffView {
+    fn new(img: git::ImageDiff) -> ImageDiffView {
+        let mut view = ImageDiffView {
+            old: None,
+            new: None,
+            old_error: img.old_error,
+            new_error: img.new_error,
+            unchanged: img.unchanged,
+        };
+        if let Some(p) = img.old {
+            match ImageView::new(p) {
+                Ok(v) => view.old = Some(v),
+                Err(e) => view.old_error = Some(e),
+            }
+        }
+        if let Some(p) = img.new {
+            match ImageView::new(p) {
+                Ok(v) => view.new = Some(v),
+                Err(e) => view.new_error = Some(e),
+            }
+        }
+        view
+    }
+}
+
 struct Geom {
     header: Rect,
     footer: Rect,
@@ -117,6 +205,8 @@ pub struct App {
     expanded_h: f32,
 
     diff: Option<git::Diff>,
+    /// Превью картинок для текущего diff (пусто для текстовых файлов).
+    diff_img: Option<ImageDiffView>,
     diff_error: Option<String>,
     diff_path: Option<String>,
     diff_loading: bool,
@@ -182,6 +272,7 @@ impl App {
             file_rects: Vec::new(),
             expanded_h: 0.0,
             diff: None,
+            diff_img: None,
             diff_error: None,
             diff_path: None,
             diff_loading: false,
@@ -401,6 +492,7 @@ impl App {
         let root = repo.root.clone();
         self.diff_path = Some(path.clone());
         self.diff = None;
+        self.diff_img = None;
         self.diff_error = None;
         self.diff_loading = true;
         self.diff_scroll = 0.0;
@@ -419,6 +511,7 @@ impl App {
     /// прыгает, когда файл ещё не выбран.
     fn clear_diff(&mut self) {
         if self.diff.is_none()
+            && self.diff_img.is_none()
             && self.diff_path.is_none()
             && self.diff_error.is_none()
             && !self.diff_loading
@@ -426,6 +519,7 @@ impl App {
             return;
         }
         self.diff = None;
+        self.diff_img = None;
         self.diff_error = None;
         self.diff_path = None;
         self.diff_loading = false;
@@ -537,17 +631,19 @@ impl App {
                     self.diff_heights.clear();
                     self.diff_heights_w = 0;
                     match res {
-                        Ok(d) => {
+                        Ok(mut d) => {
                             self.diff_error = None;
+                            self.diff_img = d.image.take().map(ImageDiffView::new);
                             self.diff = Some(d);
                         }
                         Err(e) => {
                             self.diff = None;
+                            self.diff_img = None;
                             self.diff_error = Some(e);
                         }
                     }
                     self.diff_scroll = 0.0;
-                    self.diff_jump = self.diff.is_some();
+                    self.diff_jump = self.diff_img.is_none() && self.diff.is_some();
                     self.invalidate();
                 }
             }
@@ -1780,7 +1876,7 @@ impl App {
 
         // статистика +/− — первая строка, справа
         let mut stats_left = right;
-        if let Some(d) = &self.diff {
+        if let Some(d) = self.diff.as_ref().filter(|_| self.diff_img.is_none()) {
             let rem = format!("−{}", d.removed);
             let add = format!("+{}", d.added);
             let rw = p.text_width(&rem, self.fonts.small);
@@ -1907,6 +2003,10 @@ impl App {
             return;
         }
         let nlines = self.diff.as_ref().map(|d| d.lines.len()).unwrap_or(0);
+        if self.diff_img.is_some() {
+            self.draw_diff_image(p, body);
+            return;
+        }
         if nlines == 0 {
             p.text(
                 "Нет текстовых изменений (возможно, бинарный файл)",
@@ -2045,6 +2145,150 @@ impl App {
                 thumb,
                 self.s(3.0) as f32,
                 if hot { SCROLL_THUMB_HOVER } else { SCROLL_THUMB },
+            );
+        }
+    }
+
+    /// Превью файла-картинки: «было» и «стало» рядом (или одно, если версия
+    /// одна). Обе картинки масштабируются одинаково, чтобы было видно, если
+    /// размер изменился.
+    fn draw_diff_image(&self, p: &mut Painter, body: Rect) {
+        let Some(img) = &self.diff_img else { return };
+        let inner = body.inset(self.s(14.0));
+        if inner.w <= 0 || inner.h <= 0 {
+            return;
+        }
+
+        struct Side<'a> {
+            label: &'a str,
+            view: Option<&'a ImageView>,
+            err: Option<&'a str>,
+        }
+
+        let mut items: Vec<Side> = Vec::new();
+        if img.unchanged && img.new.is_some() {
+            items.push(Side { label: "без изменений", view: img.new.as_ref(), err: None });
+        } else {
+            if img.old.is_some() || img.old_error.is_some() {
+                items.push(Side {
+                    label: "было",
+                    view: img.old.as_ref(),
+                    err: img.old_error.as_deref(),
+                });
+            }
+            if img.new.is_some() || img.new_error.is_some() {
+                items.push(Side {
+                    label: "стало",
+                    view: img.new.as_ref(),
+                    err: img.new_error.as_deref(),
+                });
+            }
+        }
+        if items.is_empty() {
+            p.text(
+                "Не удалось показать изображение",
+                Rect::new(body.x, body.y, body.w, body.h),
+                TEXT_FAINT,
+                self.fonts.ui,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            return;
+        }
+
+        let gap = self.s(14.0);
+        let areas: Vec<Rect> = if items.len() == 2 {
+            // Рядом — когда панель достаточно широкая, иначе друг под другом.
+            if inner.w >= self.s(460.0) {
+                let cw = (inner.w - gap) / 2;
+                vec![
+                    Rect::new(inner.x, inner.y, cw, inner.h),
+                    Rect::new(inner.x + cw + gap, inner.y, (inner.w - cw - gap).max(0), inner.h),
+                ]
+            } else {
+                let ch = (inner.h - gap) / 2;
+                vec![
+                    Rect::new(inner.x, inner.y, inner.w, ch),
+                    Rect::new(inner.x, inner.y + ch + gap, inner.w, (inner.h - ch - gap).max(0)),
+                ]
+            }
+        } else {
+            vec![inner]
+        };
+
+        let label_h = self.s(22.0);
+        let pic_area = |a: Rect| Rect::new(a.x, a.y + label_h, a.w, (a.h - label_h).max(0));
+
+        for (item, area) in items.iter().zip(&areas) {
+            p.text(
+                item.label,
+                Rect::new(area.x, area.y, area.w, label_h),
+                TEXT_DIM,
+                self.fonts.small,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            if let Some(v) = item.view {
+                let info = format!("{}×{} · {}", v.src_w, v.src_h, util::human_size(v.bytes));
+                p.text(
+                    &info,
+                    Rect::new(area.x, area.y, area.w, label_h),
+                    TEXT_FAINT,
+                    self.fonts.small,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // Общий масштаб: относительные размеры версий должны сохраняться.
+        let mut scale = f32::INFINITY;
+        for (item, area) in items.iter().zip(&areas) {
+            if let Some(v) = item.view {
+                let ia = pic_area(*area);
+                if ia.w > 0 && ia.h > 0 && v.w > 0 && v.h > 0 {
+                    scale = scale
+                        .min(ia.w as f32 / v.w as f32)
+                        .min(ia.h as f32 / v.h as f32);
+                }
+            }
+        }
+        if !scale.is_finite() || scale <= 0.0 {
+            scale = 1.0;
+        }
+        // Крошечные иконки не раздуваем до мыла.
+        scale = scale.min(3.0);
+
+        for (item, area) in items.iter().zip(&areas) {
+            let ia = pic_area(*area);
+            match item.view {
+                Some(v) => {
+                    let dw = (v.w as f32 * scale).max(1.0);
+                    let dh = (v.h as f32 * scale).max(1.0);
+                    let x = ia.x + ((ia.w as f32 - dw) / 2.0).round() as i32;
+                    let y = ia.y + ((ia.h as f32 - dh) / 2.0).round() as i32;
+                    let r = Rect::new(x, y, dw.round() as i32, dh.round() as i32);
+                    p.image(r, v.bmp);
+                    p.round_stroke(r, self.s(2.0) as f32, 1.0, LINE);
+                }
+                None => {
+                    p.round(ia, self.s(4.0) as f32, tint(PANEL_2, LINE, 0.3));
+                }
+            }
+        }
+
+        for (item, area) in items.iter().zip(&areas) {
+            if item.view.is_some() {
+                continue;
+            }
+            let ia = pic_area(*area).inset(self.s(12.0));
+            let (msg, col) = match item.err {
+                Some(e) => (e, RED),
+                None => ("нет версии", TEXT_FAINT),
+            };
+            p.text(
+                msg,
+                ia,
+                col,
+                self.fonts.small,
+                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
             );
         }
     }

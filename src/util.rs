@@ -33,6 +33,19 @@ pub fn plural(n: i64, one: &str, few: &str, many: &str) -> String {
 }
 
 
+/// Размер файла для шапки превью: «840 Б», «245 КБ», «3.1 МБ».
+pub fn human_size(n: u64) -> String {
+    const KB: f64 = 1024.0;
+    if n < 1024 {
+        return format!("{n} Б");
+    }
+    let kb = n as f64 / KB;
+    if kb < 1024.0 {
+        return format!("{kb:.0} КБ");
+    }
+    format!("{:.1} МБ", kb / KB)
+}
+
 /// Короткое относительное время для списка: «5 мин», «3 дн».
 pub fn relative_short(ts: i64) -> String {
     let d = now_unix() - ts;
