@@ -77,7 +77,6 @@ pub struct FileStat {
 pub struct Detail {
     pub body: String,
     pub files: Vec<FileStat>,
-    pub merge: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -443,8 +442,76 @@ pub fn details(root: &str, hash: &str, merge: bool) -> Result<Detail, String> {
                 files.push(FileStat { path, old_path: old, status: st });
             }
         }
+    } else {
+        // У merge-коммита numstat не даёт списка файлов. Сначала пробуем
+        // combined-diff (`--cc`), а если он пуст — diff к первому родителю.
+        let cc_names = run(
+            Some(root),
+            &[
+                "-c", "core.quotepath=false", "show", "--cc", "--name-only", "--format=", hash,
+            ],
+        )
+        .map(|b| decode(&b))
+        .unwrap_or_default();
+        let first_parent = run(
+            Some(root),
+            &[
+                "-c", "core.quotepath=false", "show", "-m", "--first-parent",
+                "--name-status", "--format=", "--no-color", "-M", hash,
+            ],
+        )
+        .map(|b| parse_name_status(&decode(&b)))
+        .unwrap_or_default();
+        let names: Vec<&str> = cc_names
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if names.is_empty() {
+            files = first_parent;
+        } else {
+            // Статусы и старые пути переименований берём из name-status.
+            let mut by_path: HashMap<&str, (char, Option<&str>)> = HashMap::new();
+            for f in &first_parent {
+                by_path.insert(f.path.as_str(), (f.status, f.old_path.as_deref()));
+            }
+            for name in names {
+                if files.iter().any(|f| f.path == name) {
+                    continue;
+                }
+                let (status, old) = by_path.get(name).copied().unwrap_or(('M', None));
+                files.push(FileStat {
+                    path: name.to_string(),
+                    old_path: old.map(|p| p.to_string()),
+                    status,
+                });
+            }
+        }
     }
-    Ok(Detail { body, files, merge })
+    Ok(Detail { body, files })
+}
+
+/// Разбор `--name-status`: `A\tpath`, `R100\told\tnew`, `M\tpath`.
+fn parse_name_status(text: &str) -> Vec<FileStat> {
+    let mut files = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.split('\t');
+        let status = it.next().unwrap_or("").chars().next().unwrap_or('M');
+        let first = it.next().unwrap_or("").trim();
+        let second = it.next().map(|s| s.trim());
+        let (path, old) = match second {
+            Some(p) if !p.is_empty() => (p.to_string(), Some(first.to_string())),
+            _ => (first.to_string(), None),
+        };
+        if !path.is_empty() {
+            files.push(FileStat { path, old_path: old, status });
+        }
+    }
+    files
 }
 
 const DIFF_LIMIT: usize = 8000;
@@ -748,7 +815,16 @@ fn scale_bgra(src: *const u8, sw: usize, sh: usize, stride: i32, dw: usize, dh: 
 /// По умолчанию запрашиваем файл целиком (`--unified` с огромным контекстом):
 /// так в панели виден весь файл, а изменения лишь подсвечены. Для больших
 /// файлов откатываемся к обычным трём строкам контекста.
-pub fn diff(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Result<Diff, String> {
+///
+/// У merge-коммита строим combined-diff (`--cc`), а для файлов, изменённых
+/// только одной стороной, — обычный diff к первому родителю.
+pub fn diff(
+    root: &str,
+    hash: &str,
+    path: &str,
+    old_path: Option<&str>,
+    merge: bool,
+) -> Result<Diff, String> {
     if is_image(path) {
         return Ok(image_diff(root, hash, path, old_path));
     }
@@ -756,11 +832,48 @@ pub fn diff(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Resul
         .map(|n| n <= FULL_FILE_MAX)
         .unwrap_or(true);
     let limit = if full { DIFF_LIMIT_FULL } else { DIFF_LIMIT };
+    if merge {
+        return diff_merge(root, hash, path, old_path, full, limit);
+    }
     let out = match diff_raw(root, hash, path, old_path, full) {
         Ok(o) if !o.is_empty() => o,
         other => {
             if let Some(old) = old_path.filter(|o| *o != path) {
                 if let Ok(o) = diff_raw(root, hash, old, None, full) {
+                    if !o.is_empty() {
+                        return Ok(parse_diff(&decode(&o), limit));
+                    }
+                }
+            }
+            other?
+        }
+    };
+    Ok(parse_diff(&decode(&out), limit))
+}
+
+fn diff_merge(
+    root: &str,
+    hash: &str,
+    path: &str,
+    old_path: Option<&str>,
+    full: bool,
+    limit: usize,
+) -> Result<Diff, String> {
+    // `--cc` показывает изменения сразу относительно всех родителей. Если
+    // хунков нет (файл изменён только одной стороной), берём diff к первому.
+    if let Ok(out) = combined_raw(root, hash, path, old_path, full) {
+        if !out.is_empty() {
+            let d = parse_combined_diff(&decode(&out), limit);
+            if d.lines.iter().any(|l| l.kind == DiffKind::Hunk) {
+                return Ok(d);
+            }
+        }
+    }
+    let out = match diff_raw_first_parent(root, hash, path, old_path, full) {
+        Ok(o) if !o.is_empty() => o,
+        other => {
+            if let Some(old) = old_path.filter(|o| *o != path) {
+                if let Ok(o) = diff_raw_first_parent(root, hash, old, None, full) {
                     if !o.is_empty() {
                         return Ok(parse_diff(&decode(&o), limit));
                     }
@@ -783,6 +896,69 @@ fn diff_raw(
         "-c".into(),
         "core.quotepath=false".into(),
         "show".into(),
+        "--no-color".into(),
+        "--no-ext-diff".into(),
+        "--format=".into(),
+        format!("--unified={}", if full { 1_000_000 } else { 3 }),
+        "-M".into(),
+        hash.into(),
+        "--".into(),
+        path.into(),
+    ];
+    if let Some(old) = old_path {
+        if old != path {
+            args.push(old.into());
+        }
+    }
+    let sa: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run(Some(root), &sa)
+}
+
+/// Combined-diff merge-коммита для одного файла.
+fn combined_raw(
+    root: &str,
+    hash: &str,
+    path: &str,
+    old_path: Option<&str>,
+    full: bool,
+) -> Result<Vec<u8>, String> {
+    let mut args: Vec<String> = vec![
+        "-c".into(),
+        "core.quotepath=false".into(),
+        "show".into(),
+        "--cc".into(),
+        "--no-color".into(),
+        "--no-ext-diff".into(),
+        "--format=".into(),
+        format!("--unified={}", if full { 1_000_000 } else { 3 }),
+        "-M".into(),
+        hash.into(),
+        "--".into(),
+        path.into(),
+    ];
+    if let Some(old) = old_path {
+        if old != path {
+            args.push(old.into());
+        }
+    }
+    let sa: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run(Some(root), &sa)
+}
+
+/// Diff merge-коммита только к первому родителю (fallback, если `--cc` пуст).
+fn diff_raw_first_parent(
+    root: &str,
+    hash: &str,
+    path: &str,
+    old_path: Option<&str>,
+    full: bool,
+) -> Result<Vec<u8>, String> {
+    let mut args: Vec<String> = vec![
+        "-c".into(),
+        "core.quotepath=false".into(),
+        "show".into(),
+        "-m".into(),
+        "--first-parent".into(),
         "--no-color".into(),
         "--no-ext-diff".into(),
         "--format=".into(),
@@ -866,6 +1042,140 @@ fn parse_diff(text: &str, limit: usize) -> Diff {
             (DiffKind::Meta, None, None, line.to_string())
         };
 
+        d.lines.push(DiffLine { kind, text: body, old, new });
+    }
+
+    d
+}
+
+/// Номера строк из combined-заголовка `@@@ -a,b -c,d +e,f @@@`:
+/// берём первый диапазон старой версии и диапазон новой.
+fn parse_combined_hunk_header(line: &str) -> Option<(u32, u32)> {
+    let mut old = None;
+    let mut new = None;
+    for tok in line.split_whitespace() {
+        if tok.starts_with("@@") {
+            continue;
+        }
+        if let Some(body) = tok.strip_prefix('-') {
+            if old.is_none() {
+                old = body.split(',').next().unwrap_or("").parse::<u32>().ok();
+            }
+        } else if let Some(body) = tok.strip_prefix('+') {
+            if new.is_none() {
+                new = body.split(',').next().unwrap_or("").parse::<u32>().ok();
+            }
+        }
+    }
+    Some((old?, new?))
+}
+
+/// Число родителей в combined-диффе — количество диапазонов `-` в заголовке.
+fn combined_prefix_len(line: &str) -> usize {
+    let mut n = 0;
+    for tok in line.split_whitespace().skip(1) {
+        if tok.starts_with('-') {
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    n.max(1)
+}
+
+/// Разбор combined-диффа merge-коммита: у каждой строки тела префикс из N
+/// символов (N — число родителей). Плюс в префиксе — добавление (хотя бы к
+/// одному родителю), минус — удаление, иначе контекст. Номера ведём по первому
+/// родителю и новой версии, последовательно и приблизительно — этого хватает
+/// для подсветки и счётчиков.
+fn parse_combined_diff(text: &str, limit: usize) -> Diff {
+    let mut d = Diff::default();
+    let mut in_hunk = false;
+    let mut parents = 2usize;
+    let (mut old_n, mut new_n) = (0u32, 0u32);
+
+    for raw in text.lines() {
+        if d.lines.len() >= limit {
+            d.truncated = true;
+            break;
+        }
+        let line = raw.trim_end_matches('\r');
+        if line.starts_with("diff --cc ") || line.starts_with("diff --combined ") {
+            in_hunk = false;
+        }
+        // Служебный заголовок файла уже виден в шапке панели — не дублируем.
+        if !in_hunk
+            && (line.starts_with("diff --cc ")
+                || line.starts_with("diff --combined ")
+                || line.starts_with("index ")
+                || line.starts_with("--- ")
+                || line.starts_with("+++ "))
+        {
+            continue;
+        }
+        if line.starts_with("@@@") {
+            in_hunk = true;
+            parents = combined_prefix_len(line);
+            if let Some((o, n)) = parse_combined_hunk_header(line) {
+                old_n = o;
+                new_n = n;
+            }
+            d.lines.push(DiffLine {
+                kind: DiffKind::Hunk,
+                text: line.to_string(),
+                old: None,
+                new: None,
+            });
+            continue;
+        }
+        if !in_hunk {
+            d.lines.push(DiffLine {
+                kind: DiffKind::Meta,
+                text: line.to_string(),
+                old: None,
+                new: None,
+            });
+            continue;
+        }
+        // Строка короче префикса — служебная, а не тело хунка.
+        if line.len() < parents {
+            d.lines.push(DiffLine {
+                kind: DiffKind::Meta,
+                text: line.to_string(),
+                old: None,
+                new: None,
+            });
+            continue;
+        }
+        let prefix = &line.as_bytes()[..parents];
+        // Не служебная ли это строка (`\ No newline…` и т.п.)?
+        if !prefix.iter().all(|&b| b == b'+' || b == b'-' || b == b' ') {
+            d.lines.push(DiffLine {
+                kind: DiffKind::Meta,
+                text: line.to_string(),
+                old: None,
+                new: None,
+            });
+            continue;
+        }
+        let body = line[parents..].to_string();
+        let (kind, old, new) = if prefix.contains(&b'+') {
+            let n = new_n;
+            new_n += 1;
+            d.added += 1;
+            (DiffKind::Add, None, Some(n))
+        } else if prefix.contains(&b'-') {
+            let o = old_n;
+            old_n += 1;
+            d.removed += 1;
+            (DiffKind::Del, Some(o), None)
+        } else {
+            let o = old_n;
+            let n = new_n;
+            old_n += 1;
+            new_n += 1;
+            (DiffKind::Ctx, Some(o), Some(n))
+        };
         d.lines.push(DiffLine { kind, text: body, old, new });
     }
 

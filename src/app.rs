@@ -565,6 +565,11 @@ impl App {
         }
         let Some(repo) = &self.repo else { return };
         let root = repo.root.clone();
+        let merge = self
+            .commits
+            .get(self.sel)
+            .map(|c| c.parents.len() > 1)
+            .unwrap_or(false);
         self.diff_path = Some(path.clone());
         // Сразу отсекаем возможный ответ по предыдущему файлу.
         self.diff_gen += 1;
@@ -588,7 +593,7 @@ impl App {
         self.diff_marks.clear();
         self.diff_mark_lines.clear();
         self.spawn_job(move || {
-            let res = git::diff(&root, &hash, &path, old_path.as_deref());
+            let res = git::diff(&root, &hash, &path, old_path.as_deref(), merge);
             JobResult::Diff { gen, hash, path, old_path, res }
         });
     }
@@ -1757,10 +1762,8 @@ impl App {
         if w <= 0 {
             return 0.0;
         }
-        let flags = DT_WORDBREAK | DT_NOPREFIX;
 
         let detail = self.detail.clone();
-        let merge = detail.as_ref().map(|d| d.merge).unwrap_or(false);
         let nfiles = detail.as_ref().map(|d| d.files.len()).unwrap_or(0);
 
         let file_row_h = self.s(22.0);
@@ -1768,13 +1771,6 @@ impl App {
 
         let files_h = if detail.is_none() {
             line_h
-        } else if merge {
-            p.text_height(
-                "Слияние: комбинированный diff не показывается",
-                self.fonts.small,
-                w,
-                flags,
-            )
         } else if nfiles == 0 {
             line_h
         } else {
@@ -1799,15 +1795,6 @@ impl App {
                     TEXT_FAINT,
                     self.fonts.small,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
-            }
-            Some(_) if merge => {
-                p.text(
-                    "Слияние: комбинированный diff не показывается",
-                    Rect::new(x, y, w, files_h),
-                    TEXT_FAINT,
-                    self.fonts.small,
-                    flags,
                 );
             }
             Some(d) => {
