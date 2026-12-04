@@ -1,5 +1,6 @@
 //! Приложение: состояние, отрисовка, ввод.
 
+use crate::diffcache::DiffCache;
 use crate::gdi::*;
 use crate::git::{self, ChipKind, Commit, DiffKind, RefKind};
 use crate::graph;
@@ -49,7 +50,7 @@ struct LogOk {
 enum JobResult {
     Log { gen: u64, res: Result<LogOk, String> },
     Details { hash: String, res: Result<git::Detail, String> },
-    Diff { gen: u64, hash: String, path: String, res: Result<git::Diff, String> },
+    Diff { gen: u64, hash: String, path: String, old_path: Option<String>, res: Result<git::Diff, String> },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -267,6 +268,8 @@ pub struct App {
     expanded_h: f32,
 
     diff: Option<git::Diff>,
+    /// Успешно открытые diff-ы: повторный клик по файлу не ходит в git.
+    diff_cache: DiffCache,
     /// Превью картинок для текущего diff (пусто для текстовых файлов).
     diff_img: Option<ImageDiffView>,
     /// Работает ли таймер анимации GIF.
@@ -344,6 +347,7 @@ impl App {
             file_rects: Vec::new(),
             expanded_h: 0.0,
             diff: None,
+            diff_cache: DiffCache::new(),
             diff_img: None,
             anim_on: false,
             diff_error: None,
@@ -562,6 +566,14 @@ impl App {
         let Some(repo) = &self.repo else { return };
         let root = repo.root.clone();
         self.diff_path = Some(path.clone());
+        // Сразу отсекаем возможный ответ по предыдущему файлу.
+        self.diff_gen += 1;
+        let gen = self.diff_gen;
+        // Уже смотренный файл показываем мгновенно, без «Загрузки…».
+        if let Some(d) = self.diff_cache.get(&hash, &path, old_path.as_deref()) {
+            self.apply_diff(Ok(d));
+            return;
+        }
         self.diff = None;
         self.diff_img = None;
         self.set_anim(false);
@@ -575,12 +587,41 @@ impl App {
         self.diff_line_runs.clear();
         self.diff_marks.clear();
         self.diff_mark_lines.clear();
-        self.diff_gen += 1;
-        let gen = self.diff_gen;
         self.spawn_job(move || {
             let res = git::diff(&root, &hash, &path, old_path.as_deref());
-            JobResult::Diff { gen, hash, path, res }
+            JobResult::Diff { gen, hash, path, old_path, res }
         });
+    }
+
+    /// Применить готовый diff к панели. Общий путь для кеша и ответа git,
+    /// чтобы сброс раскладки и подсветки не дублировался.
+    fn apply_diff(&mut self, res: Result<git::Diff, String>) {
+        self.diff_loading = false;
+        self.diff_heights.clear();
+        self.diff_heights_w = 0;
+        self.diff_runs.clear();
+        self.diff_line_runs.clear();
+        self.diff_marks.clear();
+        self.diff_mark_lines.clear();
+        match res {
+            Ok(mut d) => {
+                self.diff_error = None;
+                self.diff_img = d.image.take().map(ImageDiffView::new);
+                let (marks, mark_lines) = inline_marks(&d.lines);
+                self.diff_marks = marks;
+                self.diff_mark_lines = mark_lines;
+                self.diff = Some(d);
+            }
+            Err(e) => {
+                self.diff = None;
+                self.diff_img = None;
+                self.diff_error = Some(e);
+            }
+        }
+        self.sync_anim();
+        self.diff_scroll = 0.0;
+        self.diff_jump = self.diff_img.is_none() && self.diff.is_some();
+        self.invalidate();
     }
 
     /// Очистить содержимое diff. Сама панель остаётся на месте — интерфейс не
@@ -645,6 +686,7 @@ impl App {
                             if let Some(old) = &self.repo {
                                 if old.root != ok.repo.root {
                                     self.detail_cache.clear();
+                                    self.diff_cache.clear();
                                 }
                             }
                             // сохраняем ветку HEAD
@@ -721,39 +763,17 @@ impl App {
                     self.show_tooltip_if_hovered(&hash);
                     self.invalidate();
                 }
-                JobResult::Diff { gen, hash, path, res } => {
+                JobResult::Diff { gen, hash, path, old_path, res } => {
                     if gen != self.diff_gen
                         || Some(&hash) != self.sel_hash.as_ref()
                         || self.diff_path.as_deref() != Some(path.as_str())
                     {
                         continue;
                     }
-                    self.diff_loading = false;
-                    self.diff_heights.clear();
-                    self.diff_heights_w = 0;
-                    self.diff_runs.clear();
-                    self.diff_line_runs.clear();
-                    self.diff_marks.clear();
-                    self.diff_mark_lines.clear();
-                    match res {
-                        Ok(mut d) => {
-                            self.diff_error = None;
-                            self.diff_img = d.image.take().map(ImageDiffView::new);
-                            let (marks, mark_lines) = inline_marks(&d.lines);
-                            self.diff_marks = marks;
-                            self.diff_mark_lines = mark_lines;
-                            self.diff = Some(d);
-                        }
-                        Err(e) => {
-                            self.diff = None;
-                            self.diff_img = None;
-                            self.diff_error = Some(e);
-                        }
+                    if let Ok(d) = &res {
+                        self.diff_cache.insert(&hash, &path, old_path.as_deref(), d.clone());
                     }
-                    self.sync_anim();
-                    self.diff_scroll = 0.0;
-                    self.diff_jump = self.diff_img.is_none() && self.diff.is_some();
-                    self.invalidate();
+                    self.apply_diff(res);
                 }
             }
         }
