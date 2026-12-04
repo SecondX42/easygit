@@ -6,9 +6,11 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use crate::win32::{
-    BitmapData, GpRect, SHCreateMemStream, GdipBitmapLockBits, GdipBitmapUnlockBits,
-    GdipCreateBitmapFromStream, GdipDisposeImage, GdipGetImageHeight, GdipGetImageWidth,
-    IMAGE_LOCK_READ, PIXELFORMAT_32BPP_ARGB,
+    BitmapData, GpRect, PropertyItem, SHCreateMemStream, GdipBitmapLockBits,
+    GdipBitmapUnlockBits, GdipCreateBitmapFromStream, GdipDisposeImage,
+    GdipGetImageHeight, GdipGetImageWidth, GdipGetPropertyItem, GdipGetPropertyItemSize,
+    GdipImageGetFrameCount, GdipImageSelectActiveFrame, IMAGE_LOCK_READ,
+    PIXELFORMAT_32BPP_ARGB, PROP_TAG_FRAME_DELAY,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -109,16 +111,24 @@ pub struct Diff {
 
 /// Уменьшенная копия одной версии картинки: BGRA (32bpp ARGB), готовый к показу.
 #[derive(Clone)]
+pub struct ImageFrame {
+    pub pixels: Vec<u8>,
+    /// Длительность кадра в мс (0 — статичная картинка).
+    pub delay_ms: u32,
+}
+
+#[derive(Clone)]
 pub struct ImagePreview {
     /// Исходные размеры файла.
     pub src_w: u32,
     pub src_h: u32,
-    /// Размеры превью (не больше `IMAGE_PREVIEW_MAX` по длинной стороне).
+    /// Размеры превью (не больше лимита по длинной стороне).
     pub w: u32,
     pub h: u32,
     /// Размер blob-а в байтах.
     pub bytes: u64,
-    pub pixels: Vec<u8>,
+    /// Кадры анимации; у статичной картинки ровно один.
+    pub frames: Vec<ImageFrame>,
 }
 
 /// Картинка в diff: до и после. `*_error` — файл есть, но не декодировался.
@@ -454,8 +464,19 @@ const IMAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "bmp", "ico", "tif",
 const IMAGE_MAX_BYTES: u64 = 24 * 1024 * 1024;
 /// Ограничение исходного растра: 25 Мп ≈ 100 МБ в BGRA — уже перебор.
 const IMAGE_MAX_PIXELS: u64 = 25_000_000;
-/// Длинная сторона превью: панель diff всё равно уже, а память экономится.
+/// Длинная сторона статичного превью: панель diff всё равно уже.
 const IMAGE_PREVIEW_MAX: u32 = 1100;
+/// Для анимации кадров много — превью мельче, чтобы память не росла.
+const ANIM_PREVIEW_MAX: u32 = 720;
+/// Больше этого кадров — считаем GIF «слишком длинным» и показываем первый кадр.
+const ANIM_MAX_FRAMES: u32 = 300;
+/// Общий бюджет пикселей всех кадров анимации (BGRA).
+const ANIM_MAX_BYTES: u64 = 48 * 1024 * 1024;
+/// GUID `FrameDimensionTime` — ось времени GIF.
+const FRAME_DIMENSION_TIME: [u8; 16] = [
+    0x6D, 0xBD, 0xED, 0x6A, 0xB5, 0x3F, 0x8A, 0x41, 0x83, 0xA6, 0x7F, 0x45, 0x22, 0x9D, 0xC8,
+    0x72,
+];
 
 pub fn is_image(path: &str) -> bool {
     path.rsplit('.')
@@ -484,7 +505,12 @@ fn image_diff(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Dif
     };
     img.unchanged = match (&img.old, &img.new) {
         (Some(a), Some(b)) => {
-            a.src_w == b.src_w && a.src_h == b.src_h && a.pixels == b.pixels
+            a.src_w == b.src_w
+                && a.src_h == b.src_h
+                && a.frames.len() == b.frames.len()
+                && a.frames.iter().zip(&b.frames).all(|(x, y)| {
+                    x.delay_ms == y.delay_ms && x.pixels == y.pixels
+                })
         }
         _ => false,
     };
@@ -522,7 +548,7 @@ unsafe fn stream_release(stream: *mut c_void) {
     release(stream);
 }
 
-/// Декодирует blob средствами GDI+ и уменьшает до `IMAGE_PREVIEW_MAX`.
+/// Декодирует blob средствами GDI+, включая кадры анимированного GIF.
 fn decode_image(bytes: &[u8]) -> Result<ImagePreview, String> {
     if bytes.is_empty() {
         return Err("Пустой файл".into());
@@ -547,26 +573,60 @@ fn decode_image(bytes: &[u8]) -> Result<ImagePreview, String> {
             return Err("Слишком большое изображение".into());
         }
 
-        let rect = GpRect { x: 0, y: 0, width: src_w as i32, height: src_h as i32 };
-        let mut data = BitmapData::default();
-        let lock = GdipBitmapLockBits(
-            src,
-            &rect,
-            IMAGE_LOCK_READ,
-            PIXELFORMAT_32BPP_ARGB,
-            &mut data,
-        );
-        if lock != 0 || data.scan0.is_null() {
-            GdipDisposeImage(src);
-            stream_release(stream);
-            return Err("Не удалось прочитать пиксели".into());
-        }
+        // Сколько кадров на оси времени? Для png/jpeg вернётся 1 или ошибка.
+        let mut total = 0u32;
+        let timed = GdipImageGetFrameCount(src, FRAME_DIMENSION_TIME.as_ptr(), &mut total) == 0
+            && total > 1;
+        let frame_count = if timed && total <= ANIM_MAX_FRAMES {
+            total as usize
+        } else {
+            1
+        };
+        let delays = if frame_count > 1 {
+            frame_delays(src, total)
+        } else {
+            Vec::new()
+        };
+        let (w, h) = if frame_count > 1 {
+            anim_preview_dims(src_w, src_h, frame_count)
+        } else {
+            preview_dims(src_w, src_h, IMAGE_PREVIEW_MAX)
+        };
 
-        let (w, h) = preview_dims(src_w, src_h);
-        let pixels = scale_bgra(data.scan0, src_w as usize, src_h as usize, data.stride, w, h);
-        GdipBitmapUnlockBits(src, &mut data);
+        let rect = GpRect { x: 0, y: 0, width: src_w as i32, height: src_h as i32 };
+        let mut frames: Vec<ImageFrame> = Vec::with_capacity(frame_count);
+        for i in 0..frame_count {
+            if frame_count > 1
+                && GdipImageSelectActiveFrame(src, FRAME_DIMENSION_TIME.as_ptr(), i as u32) != 0
+            {
+                break;
+            }
+            let mut data = BitmapData::default();
+            let lock = GdipBitmapLockBits(
+                src,
+                &rect,
+                IMAGE_LOCK_READ,
+                PIXELFORMAT_32BPP_ARGB,
+                &mut data,
+            );
+            if lock != 0 || data.scan0.is_null() {
+                break;
+            }
+            let pixels =
+                scale_bgra(data.scan0, src_w as usize, src_h as usize, data.stride, w, h);
+            GdipBitmapUnlockBits(src, &mut data);
+            let delay_ms = if frame_count > 1 {
+                delays.get(i).copied().unwrap_or(100)
+            } else {
+                0
+            };
+            frames.push(ImageFrame { pixels, delay_ms });
+        }
         GdipDisposeImage(src);
         stream_release(stream);
+        if frames.is_empty() {
+            return Err("Не удалось прочитать пиксели".into());
+        }
 
         Ok(ImagePreview {
             src_w,
@@ -574,21 +634,65 @@ fn decode_image(bytes: &[u8]) -> Result<ImagePreview, String> {
             w: w as u32,
             h: h as u32,
             bytes: bytes.len() as u64,
-            pixels,
+            frames,
         })
     }
 }
 
-fn preview_dims(w: u32, h: u32) -> (usize, usize) {
+/// Задержки кадров GIF (PropertyTagFrameDelay, единицы — 1/100 с).
+fn frame_delays(image: *mut c_void, count: u32) -> Vec<u32> {
+    unsafe {
+        let mut size = 0u32;
+        if GdipGetPropertyItemSize(image, PROP_TAG_FRAME_DELAY, &mut size) != 0 || size < 8 {
+            return Vec::new();
+        }
+        // PropertyItem содержит указатель, поэтому буфер должен быть выровнен.
+        let mut buf = vec![0u64; (size as usize + 7) / 8];
+        let raw = buf.as_mut_ptr() as *mut u8;
+        if GdipGetPropertyItem(image, PROP_TAG_FRAME_DELAY, size, raw) != 0 {
+            return Vec::new();
+        }
+        let item = &*(raw as *const PropertyItem);
+        if item.value.is_null() || item.length < 4 {
+            return Vec::new();
+        }
+        let n = (item.length as usize / 4).min(count as usize);
+        std::slice::from_raw_parts(item.value as *const u32, n)
+            .iter()
+            .map(|cs| {
+                let ms = (*cs as u64) * 10;
+                // 0 в GIF трактуют как 100 мс; слишком быстрые кадры не гоняем.
+                if ms == 0 { 100 } else { ms.clamp(20, 10_000) as u32 }
+            })
+            .collect()
+    }
+}
+
+fn preview_dims(w: u32, h: u32, max: u32) -> (usize, usize) {
     let longest = w.max(h) as f32;
-    if longest <= IMAGE_PREVIEW_MAX as f32 {
+    if longest <= max as f32 {
         return (w as usize, h as usize);
     }
-    let k = IMAGE_PREVIEW_MAX as f32 / longest;
+    let k = max as f32 / longest;
     (
         ((w as f32 * k).round() as usize).max(1),
         ((h as f32 * k).round() as usize).max(1),
     )
+}
+
+/// Превью анимации: мельче статичного и вписанное в общий бюджет памяти.
+fn anim_preview_dims(w: u32, h: u32, frames: usize) -> (usize, usize) {
+    let (mut pw, mut ph) = preview_dims(w, h, ANIM_PREVIEW_MAX);
+    while pw as u64 * ph as u64 * 4 * frames as u64 > ANIM_MAX_BYTES
+        && (pw > 48 || ph > 48)
+    {
+        pw = ((pw as f64 * 0.85) as usize).max(1);
+        ph = ((ph as f64 * 0.85) as usize).max(1);
+        if pw < 48 && ph < 48 {
+            break;
+        }
+    }
+    (pw, ph)
 }
 
 /// Уменьшение BGRA с усреднением (до 4×4 выборок на пиксель). Без внешних

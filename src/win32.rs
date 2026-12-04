@@ -315,6 +315,18 @@ impl Default for BitmapData {
     }
 }
 
+/// GDI+ `PropertyItem` — метаданные изображения (задержки кадров GIF и т.п.).
+#[repr(C)]
+pub struct PropertyItem {
+    pub id: u32,
+    pub length: u32,
+    pub type_: u16,
+    pub value: *mut c_void,
+}
+
+/// PropertyTagFrameDelay: массив задержек кадров в 1/100 секунды.
+pub const PROP_TAG_FRAME_DELAY: u32 = 0x5100;
+
 #[link(name = "user32")]
 extern "system" {
     pub fn RegisterClassExW(lpWndClass: *const WNDCLASSEXW) -> ATOM;
@@ -501,6 +513,10 @@ extern "system" {
     pub fn GdipBitmapUnlockBits(bitmap: *mut c_void, data: *mut BitmapData) -> i32;
     pub fn GdipDrawImageRectI(g: *mut c_void, image: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> i32;
     pub fn GdipDisposeImage(image: *mut c_void) -> i32;
+    pub fn GdipImageGetFrameCount(image: *mut c_void, dimensionID: *const u8, count: *mut u32) -> i32;
+    pub fn GdipImageSelectActiveFrame(image: *mut c_void, dimensionID: *const u8, index: u32) -> i32;
+    pub fn GdipGetPropertyItemSize(image: *mut c_void, propID: u32, size: *mut u32) -> i32;
+    pub fn GdipGetPropertyItem(image: *mut c_void, propID: u32, size: u32, buffer: *mut u8) -> i32;
 }
 
 #[link(name = "dwmapi")]

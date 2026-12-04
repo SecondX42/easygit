@@ -9,13 +9,16 @@ use crate::win32::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 const LIMIT: usize = 4000;
 const WM_JOB: UINT = WM_APP + 1;
 const TIMER_TOOLTIP: usize = 1;
+const TIMER_ANIM: usize = 2;
 /// Задержка перед показом тела коммита (мс).
 const TOOLTIP_DELAY: UINT = 700;
+/// Период анимации GIF: кадры обычно 50–100 мс, 25 мс достаточно точно.
+const ANIM_TICK: UINT = 25;
 
 const FW_NORMAL: i32 = 400;
 const FW_SEMIBOLD: i32 = 600;
@@ -74,57 +77,89 @@ enum Drag {
     MiniDiff,
 }
 
-/// Готовая к рисованию картинка: GDI+ Bitmap поверх собственного BGRA-буфера.
-/// Буфер и Bitmap живут вместе: `GdipDisposeImage` вызывается раньше, чем
-/// освободится `pixels`.
-struct ImageView {
+/// Один кадр: GDI+ Bitmap поверх собственного BGRA-буфера.
+struct ImageFrame {
     bmp: *mut c_void,
-    w: u32,
-    h: u32,
-    src_w: u32,
-    src_h: u32,
-    bytes: u64,
-    pixels: Vec<u8>,
+    delay_ms: u32,
+    /// Буфер, на который смотрит Bitmap: живёт ровно столько же.
+    _pixels: Vec<u8>,
 }
 
-impl ImageView {
-    fn new(p: git::ImagePreview) -> Result<ImageView, String> {
-        let (w, h) = (p.w, p.h);
-        let mut view = ImageView {
-            bmp: std::ptr::null_mut(),
-            w,
-            h,
-            src_w: p.src_w,
-            src_h: p.src_h,
-            bytes: p.bytes,
-            pixels: p.pixels,
-        };
-        unsafe {
-            let mut bmp: *mut c_void = std::ptr::null_mut();
-            let st = GdipCreateBitmapFromScan0(
-                w as i32,
-                h as i32,
-                (w * 4) as i32,
-                PIXELFORMAT_32BPP_ARGB,
-                view.pixels.as_mut_ptr(),
-                &mut bmp,
-            );
-            if st != 0 || bmp.is_null() {
-                return Err("Не удалось подготовить изображение".into());
-            }
-            view.bmp = bmp;
-        }
-        Ok(view)
-    }
-}
-
-impl Drop for ImageView {
+impl Drop for ImageFrame {
     fn drop(&mut self) {
         unsafe {
             if !self.bmp.is_null() {
                 GdipDisposeImage(self.bmp);
             }
         }
+    }
+}
+
+/// Готовая к рисованию картинка: один кадр или анимированный GIF.
+struct ImageView {
+    frames: Vec<ImageFrame>,
+    current: usize,
+    next_at: Instant,
+    w: u32,
+    h: u32,
+    src_w: u32,
+    src_h: u32,
+    bytes: u64,
+}
+
+impl ImageView {
+    fn new(p: git::ImagePreview) -> Result<ImageView, String> {
+        let (w, h) = (p.w, p.h);
+        let mut frames: Vec<ImageFrame> = Vec::with_capacity(p.frames.len());
+        for mut f in p.frames {
+            let mut bmp: *mut c_void = std::ptr::null_mut();
+            let st = unsafe {
+                GdipCreateBitmapFromScan0(
+                    w as i32,
+                    h as i32,
+                    (w * 4) as i32,
+                    PIXELFORMAT_32BPP_ARGB,
+                    f.pixels.as_mut_ptr(),
+                    &mut bmp,
+                )
+            };
+            if st != 0 || bmp.is_null() {
+                return Err("Не удалось подготовить изображение".into());
+            }
+            frames.push(ImageFrame { bmp, delay_ms: f.delay_ms.max(20), _pixels: f.pixels });
+        }
+        if frames.is_empty() {
+            return Err("Нет кадров изображения".into());
+        }
+        let delay = frames[0].delay_ms as u64;
+        Ok(ImageView {
+            frames,
+            current: 0,
+            next_at: Instant::now() + Duration::from_millis(delay),
+            w,
+            h,
+            src_w: p.src_w,
+            src_h: p.src_h,
+            bytes: p.bytes,
+        })
+    }
+
+    fn bmp(&self) -> *mut c_void {
+        self.frames[self.current].bmp
+    }
+
+    fn animated(&self) -> bool {
+        self.frames.len() > 1
+    }
+
+    /// Переключить кадр, если подошло время. Возвращает true, если кадр сменился.
+    fn tick(&mut self, now: Instant) -> bool {
+        if self.frames.len() < 2 || now < self.next_at {
+            return false;
+        }
+        self.current = (self.current + 1) % self.frames.len();
+        self.next_at = now + Duration::from_millis(self.frames[self.current].delay_ms as u64);
+        true
     }
 }
 
@@ -159,6 +194,22 @@ impl ImageDiffView {
             }
         }
         view
+    }
+
+    fn animated(&self) -> bool {
+        self.old.as_ref().is_some_and(ImageView::animated)
+            || self.new.as_ref().is_some_and(ImageView::animated)
+    }
+
+    fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(v) = &mut self.old {
+            changed |= v.tick(now);
+        }
+        if let Some(v) = &mut self.new {
+            changed |= v.tick(now);
+        }
+        changed
     }
 }
 
@@ -207,6 +258,8 @@ pub struct App {
     diff: Option<git::Diff>,
     /// Превью картинок для текущего diff (пусто для текстовых файлов).
     diff_img: Option<ImageDiffView>,
+    /// Работает ли таймер анимации GIF.
+    anim_on: bool,
     diff_error: Option<String>,
     diff_path: Option<String>,
     diff_loading: bool,
@@ -273,6 +326,7 @@ impl App {
             expanded_h: 0.0,
             diff: None,
             diff_img: None,
+            anim_on: false,
             diff_error: None,
             diff_path: None,
             diff_loading: false,
@@ -493,6 +547,7 @@ impl App {
         self.diff_path = Some(path.clone());
         self.diff = None;
         self.diff_img = None;
+        self.set_anim(false);
         self.diff_error = None;
         self.diff_loading = true;
         self.diff_scroll = 0.0;
@@ -520,6 +575,7 @@ impl App {
         }
         self.diff = None;
         self.diff_img = None;
+        self.set_anim(false);
         self.diff_error = None;
         self.diff_path = None;
         self.diff_loading = false;
@@ -529,6 +585,26 @@ impl App {
         self.diff_heights_w = 0;
         self.diff_gen += 1;
         self.invalidate();
+    }
+
+    /// Включить/выключить таймер анимации GIF.
+    fn set_anim(&mut self, on: bool) {
+        if self.anim_on == on {
+            return;
+        }
+        self.anim_on = on;
+        unsafe {
+            if on {
+                SetTimer(self.hwnd, TIMER_ANIM, ANIM_TICK, std::ptr::null());
+            } else {
+                KillTimer(self.hwnd, TIMER_ANIM);
+            }
+        }
+    }
+
+    fn sync_anim(&mut self) {
+        let on = self.diff_img.as_ref().is_some_and(ImageDiffView::animated);
+        self.set_anim(on);
     }
 
     pub fn on_job(&mut self) {
@@ -642,6 +718,7 @@ impl App {
                             self.diff_error = Some(e);
                         }
                     }
+                    self.sync_anim();
                     self.diff_scroll = 0.0;
                     self.diff_jump = self.diff_img.is_none() && self.diff.is_some();
                     self.invalidate();
@@ -2227,7 +2304,17 @@ impl App {
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             if let Some(v) = item.view {
-                let info = format!("{}×{} · {}", v.src_w, v.src_h, util::human_size(v.bytes));
+                let info = if v.animated() {
+                    format!(
+                        "{}×{} · {} · {}",
+                        v.src_w,
+                        v.src_h,
+                        util::plural(v.frames.len() as i64, "кадр", "кадра", "кадров"),
+                        util::human_size(v.bytes)
+                    )
+                } else {
+                    format!("{}×{} · {}", v.src_w, v.src_h, util::human_size(v.bytes))
+                };
                 p.text(
                     &info,
                     Rect::new(area.x, area.y, area.w, label_h),
@@ -2265,7 +2352,7 @@ impl App {
                     let x = ia.x + ((ia.w as f32 - dw) / 2.0).round() as i32;
                     let y = ia.y + ((ia.h as f32 - dh) / 2.0).round() as i32;
                     let r = Rect::new(x, y, dw.round() as i32, dh.round() as i32);
-                    p.image(r, v.bmp);
+                    p.image(r, v.bmp());
                     p.round_stroke(r, self.s(2.0) as f32, 1.0, LINE);
                 }
                 None => {
@@ -2456,8 +2543,19 @@ impl App {
         self.invalidate();
     }
 
-    /// Сработал таймер длительного наведения: показать тело коммита.
+    /// Сработал таймер: анимация GIF или длительное наведение на коммит.
     pub fn on_timer(&mut self, id: usize) {
+        if id == TIMER_ANIM {
+            let now = Instant::now();
+            let changed = self.diff_img.as_mut().is_some_and(|img| img.tick(now));
+            if !self.diff_img.as_ref().is_some_and(ImageDiffView::animated) {
+                self.set_anim(false);
+            }
+            if changed {
+                self.invalidate();
+            }
+            return;
+        }
         if id != TIMER_TOOLTIP {
             return;
         }
