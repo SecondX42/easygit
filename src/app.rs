@@ -112,7 +112,6 @@ enum Hover {
     BtnDiffWrap,
     BtnImgZoomOut,
     BtnImgZoomIn,
-    BtnImgReset,
     BtnImgPrev,
     BtnImgPlay,
     BtnImgNext,
@@ -420,7 +419,6 @@ struct Geom {
     img_zoom_label: Rect,
     img_zoom_out: Rect,
     img_zoom_in: Rect,
-    img_zoom_reset: Rect,
     /// Покадровое управление анимированной картинкой.
     img_frame_label: Rect,
     img_prev: Rect,
@@ -1560,9 +1558,7 @@ impl App {
                 Rect::new(img_prev.x - self.s(4.0) - self.s(66.0), img_y, self.s(66.0), img_h);
             zoom_anchor = img_frame_label.x - self.s(4.0);
         }
-        let img_zoom_reset = Rect::new(zoom_anchor - self.s(46.0), img_y, self.s(46.0), img_h);
-        let img_zoom_in =
-            Rect::new(img_zoom_reset.x - self.s(2.0) - self.s(20.0), img_y, self.s(20.0), img_h);
+        let img_zoom_in = Rect::new(zoom_anchor - self.s(20.0), img_y, self.s(20.0), img_h);
         let img_zoom_out =
             Rect::new(img_zoom_in.x - self.s(2.0) - self.s(20.0), img_y, self.s(20.0), img_h);
         let img_zoom_label =
@@ -1594,7 +1590,6 @@ impl App {
             img_zoom_label,
             img_zoom_out,
             img_zoom_in,
-            img_zoom_reset,
             img_frame_label,
             img_prev,
             img_play,
@@ -2107,9 +2102,6 @@ impl App {
                 }
                 if g.img_zoom_in.contains(x, y) {
                     return Hover::BtnImgZoomIn;
-                }
-                if g.img_zoom_reset.contains(x, y) {
-                    return Hover::BtnImgReset;
                 }
                 if g.img_prev.contains(x, y) {
                     return Hover::BtnImgPrev;
@@ -3948,7 +3940,7 @@ impl App {
         }
     }
 
-    /// Управление картинкой в шапке diff: «−», процент, «+», сброс, а для GIF —
+    /// Управление картинкой в шапке diff: «−», процент, «+», а для GIF —
     /// кадры и пауза. Рисуется вместо кнопки переноса строк.
     fn draw_diff_image_controls(&self, p: &mut Painter, g: &Geom) {
         let Some(img) = &self.diff_img else { return };
@@ -3973,21 +3965,6 @@ impl App {
         p.line((cx - d) as f32, cy as f32, (cx + d) as f32, cy as f32, 1.3, col);
         p.line(cx as f32, (cy - d) as f32, cx as f32, (cy + d) as f32, 1.3, col);
 
-        // Сброс зума к режиму «вписать в область» (zoom = 1.0).
-        if self.hover == Hover::BtnImgReset {
-            p.round(g.img_zoom_reset, rad, BTN_HOVER);
-        }
-        p.text(
-            "вписать",
-            g.img_zoom_reset,
-            if self.hover == Hover::BtnImgReset || img.zoom > 1.0001 {
-                TEXT
-            } else {
-                TEXT_DIM
-            },
-            self.fonts.small,
-            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
         p.text(
             &format!("{}%", (img.zoom * 100.0).round() as i32),
             g.img_zoom_label,
@@ -4562,7 +4539,6 @@ impl App {
             Hover::BtnDiffWrap => self.toggle_diff_wrap(),
             Hover::BtnImgZoomOut => self.image_zoom_step(1.0 / IMG_ZOOM_STEP),
             Hover::BtnImgZoomIn => self.image_zoom_step(IMG_ZOOM_STEP),
-            Hover::BtnImgReset => self.image_zoom_reset(),
             Hover::BtnImgPrev => self.image_step_frame(-1),
             Hover::BtnImgNext => self.image_step_frame(1),
             Hover::BtnImgPlay => self.image_toggle_pause(),
@@ -5467,7 +5443,6 @@ impl App {
             | Hover::BtnDiffWrap
             | Hover::BtnImgZoomOut
             | Hover::BtnImgZoomIn
-            | Hover::BtnImgReset
             | Hover::BtnImgPrev
             | Hover::BtnImgPlay
             | Hover::BtnImgNext
