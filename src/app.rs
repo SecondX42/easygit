@@ -2557,29 +2557,50 @@ impl App {
 
         let info_right = (stats_left - self.s(8.0)).max(pane.x + pad);
         if let Some(path) = &self.diff_path {
-            // Имя файла — крупно и ярко (как акцент в проводнике), полный
-            // путь под ним — мелким приглушённым шрифтом, как раньше.
+            // Одна строка-«хлебные крошки»: каталог приглушённым шрифтом,
+            // имя файла — крупнее и ярче. Путь при нехватке места сжимается
+            // с начала, чтобы имя всегда оставалось видимым.
+            let avail = (info_right - pane.x - pad).max(0);
             let name = file_name(path);
-            p.text(
-                &name,
-                Rect::new(pane.x + pad, g.diff_head.y + self.s(1.0), (info_right - pane.x - pad).max(0), top_h),
-                TEXT,
-                self.fonts.h1,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            let path_y = g.diff_head.y + self.s(23.0);
-            p.text(
-                path,
-                Rect::new(
-                    pane.x + pad,
-                    path_y,
-                    (g.diff_head.w - pad * 2).max(0),
-                    (g.diff_head.bottom() - path_y - self.s(2.0)).max(0),
-                ),
-                TEXT_FAINT,
-                self.fonts.small,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+            let dir = &path[..path.len().saturating_sub(name.len())];
+            let line_y = g.diff_head.y + self.s(2.0);
+            let line_h = (g.diff_head.h - self.s(4.0)).max(1);
+            let name_font = self.fonts.h1;
+            let dir_font = self.fonts.title;
+            let name_w = p.text_width(&name, name_font);
+            let show_name = |p: &mut Painter, x: i32, w: i32| {
+                p.text(
+                    &name,
+                    Rect::new(x, line_y, w.max(0), line_h),
+                    TEXT,
+                    name_font,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            };
+            if dir.is_empty() || name_w >= avail {
+                show_name(p, pane.x + pad, avail);
+            } else {
+                let gap = self.s(2.0);
+                let dir_max = avail - name_w - gap;
+                if dir_max <= self.s(8.0) {
+                    show_name(p, pane.x + pad, avail);
+                } else {
+                    let shown = truncate_path(p, dir, dir_max, dir_font);
+                    let dir_w = if shown.is_empty() {
+                        0
+                    } else {
+                        p.text(
+                            &shown,
+                            Rect::new(pane.x + pad, line_y, dir_max, line_h),
+                            TEXT_FAINT,
+                            dir_font,
+                            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                        );
+                        p.text_width(&shown, dir_font)
+                    };
+                    show_name(p, pane.x + pad + dir_w, avail - dir_w);
+                }
+            }
         } else {
             p.text(
                 "ИЗМЕНЕНИЯ ФАЙЛА",
@@ -3225,6 +3246,42 @@ fn commit_tooltip(c: &git::Commit, body: &str) -> String {
 /// Имя файла без каталогов — для шапки diff и списка файлов.
 fn file_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+}
+
+/// Сжать путь спереди под ширину `max_w`, оставив хвост у имени файла:
+/// `…/Scenes/Dev_PlanetAudit.unity`. Режем по границе каталога, чтобы не
+/// оставлять половину имени папки.
+fn truncate_path(p: &mut Painter, text: &str, max_w: i32, font: HFONT) -> String {
+    if max_w <= 0 {
+        return String::new();
+    }
+    if p.text_width(text, font) <= max_w {
+        return text.to_string();
+    }
+    let ell = "…";
+    let ell_w = p.text_width(ell, font);
+    if ell_w > max_w {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let cand: String = std::iter::once('…').chain(chars[start..].iter().copied()).collect();
+        if p.text_width(&cand, font) <= max_w {
+            break;
+        }
+        start += 1;
+    }
+    if start >= chars.len() {
+        return ell.to_string();
+    }
+    while start < chars.len() && chars[start] != '/' && chars[start] != '\\' {
+        start += 1;
+    }
+    if start >= chars.len() {
+        return ell.to_string();
+    }
+    std::iter::once('…').chain(chars[start..].iter().copied()).collect()
 }
 
 /// Каталог файла без имени — приглушённая правая колонка в списке файлов.
