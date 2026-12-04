@@ -34,6 +34,13 @@ const CTX_SELECT_ALL: u32 = 4;
 const CTX_COMMIT_ID: u32 = 5;
 const CTX_COMMIT_MSG: u32 = 6;
 const CTX_FILE_PATH: u32 = 7;
+/// Пункты меню настроек (шестерёнка в шапке).
+const CTX_SET_WRAP: u32 = 20;
+const CTX_SET_SYNTAX: u32 = 21;
+const CTX_SET_MINIMAP: u32 = 22;
+const CTX_SET_TOOLTIPS: u32 = 23;
+const CTX_SET_RESET_DIFF: u32 = 24;
+const CTX_SET_DEFAULTS: u32 = 25;
 
 const FW_NORMAL: i32 = 400;
 const FW_SEMIBOLD: i32 = 600;
@@ -73,6 +80,7 @@ enum Hover {
     FileRow(usize),
     BtnOpen,
     BtnRefresh,
+    BtnSettings,
     BtnMin,
     BtnMax,
     BtnClose,
@@ -98,6 +106,8 @@ enum Drag {
     MiniDiff,
     /// Выделение строк diff протяжкой; якорь лежит в `diff_anchor`.
     SelectDiff,
+    /// Выделение текста в поле поиска мышью.
+    FindSelect,
 }
 
 /// Один окрашенный фрагмент diff-строки в координатах текстовой области.
@@ -117,6 +127,8 @@ struct MenuItem {
     id: u32,
     label: String,
     enabled: bool,
+    /// Отметка у переключателей в меню настроек.
+    checked: bool,
 }
 
 /// Собственное контекстное меню в стиле приложения (нативное светлое
@@ -132,6 +144,8 @@ struct MenuState {
     /// Цель команд: строка истории или файл раскрытого коммита.
     row: Option<usize>,
     file: Option<usize>,
+    /// Меню настроек: пункты с отметками, после команды остаётся открытым.
+    checkable: bool,
 }
 
 /// Один кадр: GDI+ Bitmap поверх собственного BGRA-буфера.
@@ -289,6 +303,7 @@ struct Geom {
     btn_diff_wrap: Rect,
     btn_open: Rect,
     btn_refresh: Rect,
+    btn_settings: Rect,
     btn_min: Rect,
     btn_max: Rect,
     btn_close: Rect,
@@ -331,6 +346,12 @@ pub struct App {
     diff_scroll: f32,
     /// Перенос длинных строк в diff. false — горизонтальная прокрутка.
     wrap: bool,
+    /// Подсветка синтаксиса в diff (настройка).
+    syntax: bool,
+    /// Показывать миникарту справа от текста diff (настройка).
+    minimap: bool,
+    /// Показывать описания коммитов при длительном наведении (настройка).
+    show_tooltips: bool,
     /// Горизонтальный сдвиг текста diff, логические px.
     diff_hscroll: i32,
     /// Ширина клетки моноширинного шрифта (для попадания мышью в символ).
@@ -348,6 +369,8 @@ pub struct App {
     diff_layout_dpi: u32,
     /// Режим переноса, для которого посчитана текущая раскладка.
     diff_layout_wrap: bool,
+    /// Состояние подсветки, для которого посчитана раскладка.
+    diff_layout_syn: bool,
     /// Изменённые фрагменты внутри пар удалённая/добавленная строка.
     diff_marks: Vec<(u32, u32)>,
     diff_mark_lines: Vec<(u32, u32)>,
@@ -368,6 +391,12 @@ pub struct App {
     /// Видима ли каретка в поле поиска (мигает по таймеру).
     find_caret: bool,
     caret_timer_on: bool,
+    /// Позиция каретки (байт в запросе) и якорь выделения текста.
+    find_caret_pos: usize,
+    find_anchor: Option<usize>,
+    /// Текстовая область поля поиска и её горизонтальный сдвиг (для мыши).
+    find_inner: Rect,
+    find_scroll: i32,
 
     dpi: u32,
     scale: f32,
@@ -408,6 +437,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let dpi = if dpi == 0 { 96 } else { dpi };
+        let settings = util::load_settings();
         let mut app = App {
             hwnd,
             repo: None,
@@ -433,7 +463,10 @@ impl App {
             diff_path: None,
             diff_loading: false,
             diff_scroll: 0.0,
-            wrap: true,
+            wrap: settings.wrap,
+            syntax: settings.syntax,
+            minimap: settings.minimap,
+            show_tooltips: settings.tooltips,
             diff_hscroll: 0,
             diff_cw: 0,
             diff_content_w: 0,
@@ -445,6 +478,7 @@ impl App {
             diff_layout_gen: 0,
             diff_layout_dpi: 0,
             diff_layout_wrap: true,
+            diff_layout_syn: true,
             diff_marks: Vec::new(),
             diff_mark_lines: Vec::new(),
             diff_gen: 0,
@@ -457,6 +491,10 @@ impl App {
             find_cur: 0,
             find_caret: true,
             caret_timer_on: false,
+            find_caret_pos: 0,
+            find_anchor: None,
+            find_inner: Rect::new(0, 0, 0, 0),
+            find_scroll: 0,
             dpi,
             scale: dpi as f32 / 96.0,
             cw: 0,
@@ -774,7 +812,21 @@ impl App {
         }
         self.wrap = !self.wrap;
         self.diff_hscroll = 0;
+        self.save_settings();
         self.invalidate();
+    }
+
+    fn settings(&self) -> util::Settings {
+        util::Settings {
+            wrap: self.wrap,
+            syntax: self.syntax,
+            minimap: self.minimap,
+            tooltips: self.show_tooltips,
+        }
+    }
+
+    fn save_settings(&self) {
+        util::save_settings(&self.settings());
     }
 
     /// Включить/выключить таймер анимации GIF.
@@ -1014,8 +1066,9 @@ impl App {
         let btn_y = self.s(9.0);
         let ctrl_w = self.s(46.0);
         let ctrl_x = self.cw - ctrl_w * 3;
+        let btn_settings = Rect::new(ctrl_x - self.s(8.0) - self.s(30.0), btn_y, self.s(30.0), btn_h);
         let btn_open = Rect::new(
-            ctrl_x - self.s(10.0) - btn_open_w,
+            btn_settings.x - self.s(8.0) - btn_open_w,
             btn_y,
             btn_open_w,
             btn_h,
@@ -1102,6 +1155,7 @@ impl App {
             btn_diff_wrap,
             btn_open,
             btn_refresh,
+            btn_settings,
             btn_min,
             btn_max,
             btn_close,
@@ -1116,7 +1170,7 @@ impl App {
     /// Ширина текстовой области diff (без номеров, миникарты и скроллбара).
     fn diff_text_w(&self, body: Rect) -> i32 {
         let text_x = body.x + self.s(82.0);
-        let reserve = self.diff.is_some() && body.h >= self.s(80.0);
+        let reserve = self.minimap && self.diff.is_some() && body.h >= self.s(80.0);
         (body.right() - if reserve { self.s(34.0) } else { self.s(18.0) } - text_x).max(0)
     }
 
@@ -1295,7 +1349,7 @@ impl App {
     /// Миникарта diff: узкая полоса слева от скроллбара. Видна, только когда
     /// содержимое длиннее области и высоты строк уже измерены.
     fn mini_rect(&self, body: Rect) -> Option<Rect> {
-        if self.diff.is_none() || body.h < self.s(80.0) {
+        if !self.minimap || self.diff.is_none() || body.h < self.s(80.0) {
             return None;
         }
         if self.diff_content_h() <= body.h as f32 {
@@ -1327,6 +1381,9 @@ impl App {
         }
         if g.btn_min.contains(x, y) {
             return Hover::BtnMin;
+        }
+        if g.btn_settings.contains(x, y) {
+            return Hover::BtnSettings;
         }
         if self.repo.is_none() {
             if g.empty_open.contains(x, y) {
@@ -1502,6 +1559,7 @@ impl App {
             self.draw_header(p, &g);
             self.draw_footer(p, &g);
             self.draw_empty(p, &g);
+            self.draw_menu(p);
             return;
         }
 
@@ -1571,7 +1629,21 @@ impl App {
         if self.repo.is_some() {
             self.draw_button(p, g.btn_refresh, "Обновить", self.hover == Hover::BtnRefresh);
         }
+        self.draw_settings_button(p, g);
         self.draw_caption_buttons(p, g);
+    }
+
+    fn draw_settings_button(&self, p: &mut Painter, g: &Geom) {
+        let hot = self.hover == Hover::BtnSettings;
+        let menu_on = self.menu.as_ref().is_some_and(|m| m.checkable);
+        let bg = if hot || menu_on { BTN_HOVER } else { PANEL_TOP };
+        if hot || menu_on {
+            p.round(g.btn_settings, self.s(6.0) as f32, bg);
+        }
+        let color = if hot || menu_on { TEXT } else { TEXT_DIM };
+        let cx = g.btn_settings.x + g.btn_settings.w / 2;
+        let cy = g.btn_settings.y + g.btn_settings.h / 2;
+        draw_gear(p, cx, cy, self.s(8.0), color, bg);
     }
 
     fn draw_caption_buttons(&self, p: &mut Painter, g: &Geom) {
@@ -2240,6 +2312,7 @@ impl App {
         if self.diff_layout_gen == self.diff_gen
             && self.diff_layout_dpi == self.dpi
             && self.diff_layout_wrap == self.wrap
+            && self.diff_layout_syn == self.syntax
             && self.diff_heights_w == text_w
             && self.diff_heights.len() == n
             && self.diff_line_runs.len() == n
@@ -2254,14 +2327,18 @@ impl App {
         self.diff_layout_gen = self.diff_gen;
         self.diff_layout_dpi = self.dpi;
         self.diff_layout_wrap = self.wrap;
+        self.diff_layout_syn = self.syntax;
         if text_w <= 0 {
             return;
         }
-        let lang = self
-            .diff_path
-            .as_deref()
-            .map(highlight::lang_for)
-            .unwrap_or(Lang::None);
+        let lang = if self.syntax {
+            self.diff_path
+                .as_deref()
+                .map(highlight::lang_for)
+                .unwrap_or(Lang::None)
+        } else {
+            Lang::None
+        };
         // Consolas моноширинный: одной мерки хватает, дальше всё считается в
         // «клетках» без вызовов GDI на каждое слово.
         let cw = (p.measure("0000000000", self.fonts.mono_small) / 10).max(1);
@@ -2321,7 +2398,7 @@ impl App {
 
     /// Панель поиска: индикатор активности, поле запроса, счётчик и стрелки
     /// перехода между совпадениями. Фигуры рисуются до текста.
-    fn draw_diff_find(&self, p: &mut Painter, g: &Geom) {
+    fn draw_diff_find(&mut self, p: &mut Painter, g: &Geom) {
         let f = g.diff_find;
         if f.h <= 0 {
             return;
@@ -2447,6 +2524,7 @@ impl App {
         }
 
         if field.w <= 0 || field.h <= 0 {
+            self.find_inner = Rect::new(0, 0, 0, 0);
             return;
         }
         // Поле выше текста на пару пикселей: иначе нижние части букв
@@ -2458,30 +2536,57 @@ impl App {
             (field.h - self.s(2.0)).max(0),
         );
         let placeholder = "Поиск по файлу";
-        let ph_w = p.text_width(placeholder, self.fonts.mono_small);
-        let query = &self.find_query;
-        let query_w = p.text_width(query, self.fonts.mono_small);
+        let cw = self.diff_cw.max(1);
         let caret_w = self.s(2.0).max(1);
-        let avail = (inner.w - caret_w).max(0);
-        // Длинный запрос показываем хвостом: последний символ всегда виден.
-        let query_x = if query_w <= avail {
-            inner.x
-        } else {
-            inner.right() - caret_w - query_w
-        };
+        let len = self.find_query.len();
+        let caret = self.find_caret_pos.min(len);
+        let sel = self.find_sel_range();
+        let caret_px = cells_width(&self.find_query[..caret], cw);
+        let total_w = cells_width(&self.find_query, cw);
+        // Горизонтальный сдвиг: каретка всегда в видимой части поля.
+        let max_scroll = (total_w + caret_w - inner.w).max(0);
+        let mut scroll = self.find_scroll.clamp(0, max_scroll);
+        if caret_px + caret_w > scroll + inner.w {
+            scroll = caret_px + caret_w - inner.w;
+        }
+        if caret_px < scroll {
+            scroll = caret_px;
+        }
+        scroll = scroll.clamp(0, max_scroll);
+        self.find_inner = inner;
+        self.find_scroll = scroll;
+        let text_x = inner.x - scroll;
+
         let saved = p.clip(inner);
-        if query.is_empty() {
+        if self.find_query.is_empty() {
+            // Пустое поле: каретка стоит в начале строки, текст-подсказка — после неё.
             p.text(
                 placeholder,
-                Rect::new(inner.x, inner.y, inner.w.max(0), inner.h),
+                Rect::new(
+                    inner.x + caret_w,
+                    inner.y,
+                    (inner.w - caret_w).max(0),
+                    inner.h,
+                ),
                 TEXT_FAINT,
                 self.fonts.mono_small,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
         } else {
+            // Выделенный фрагмент запроса — акцентным фоном.
+            if let Some((a, b)) = sel {
+                let x0 = (text_x + cells_width(&self.find_query[..a], cw)).max(inner.x);
+                let x1 = (text_x + cells_width(&self.find_query[..b], cw)).min(inner.right());
+                if x1 > x0 {
+                    p.fill(
+                        Rect::new(x0, inner.y, x1 - x0, inner.h),
+                        tint(ACCENT, PANEL_2, 0.5),
+                    );
+                }
+            }
             p.text(
-                query,
-                Rect::new(query_x, inner.y, (inner.right() - query_x).max(0), inner.h),
+                &self.find_query,
+                Rect::new(text_x, inner.y, (total_w + 2).max(0), inner.h),
                 TEXT,
                 self.fonts.mono_small,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -2489,11 +2594,9 @@ impl App {
         }
         p.unclip(saved);
         if self.find_caret {
-            let caret_x = if query.is_empty() {
-                (inner.x + ph_w + self.s(2.0)).min(inner.right() - caret_w)
-            } else {
-                (query_x + query_w).min(inner.right() - caret_w)
-            };
+            let caret_x = (text_x + caret_px)
+                .min(inner.right() - caret_w)
+                .max(inner.x);
             p.fill(
                 Rect::new(
                     caret_x,
@@ -3336,6 +3439,9 @@ impl App {
     }
 
     fn arm_tooltip(&mut self, i: usize, x: i32, y: i32) {
+        if !self.show_tooltips {
+            return;
+        }
         self.tooltip = None;
         self.hover_pending = None;
         self.tooltip_row = Some(i);
@@ -3438,6 +3544,28 @@ impl App {
         // Клик вне строк diff снимает выделение (контекстное меню сюда не идёт).
         // Панель поиска — исключение: работа с ней не трогает выделение строк.
         let in_find = g.diff_find.h > 0 && g.diff_find.contains(x, y);
+        if in_find && self.find_inner.contains(x, y) {
+            let hit = self.hit_test(x, y);
+            if matches!(hit, Hover::None) {
+                let pos = self.find_pos_from_x(x);
+                let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+                if shift {
+                    if self.find_anchor.is_none() {
+                        self.find_anchor = Some(self.find_caret_pos);
+                    }
+                } else {
+                    self.find_anchor = Some(pos);
+                }
+                self.find_caret_pos = pos;
+                self.find_caret = true;
+                self.drag = Some(Drag::FindSelect);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.invalidate();
+                return;
+            }
+        }
         if !g.diff_body.contains(x, y) && !in_find {
             self.diff_sel = None;
             self.diff_anchor = None;
@@ -3446,6 +3574,10 @@ impl App {
         match hit {
             Hover::BtnOpen | Hover::EmptyOpen => self.open_folder_dialog(),
             Hover::BtnRefresh => self.reload(),
+            Hover::BtnSettings => {
+                let g = self.geom();
+                self.open_settings_menu(g.btn_settings.x, g.btn_settings.bottom() + self.s(4.0));
+            }
             Hover::BtnMin => unsafe {
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
             },
@@ -3629,6 +3761,10 @@ impl App {
                         }
                     }
                 }
+                Drag::FindSelect => {
+                    self.find_caret_pos = self.find_pos_from_x(x);
+                    self.find_caret = true;
+                }
             }
             self.invalidate();
             return;
@@ -3761,6 +3897,9 @@ impl App {
         self.find_query.clear();
         self.find_matches.clear();
         self.find_cur = 0;
+        self.find_caret_pos = 0;
+        self.find_anchor = None;
+        self.find_scroll = 0;
         self.set_caret_timer(false);
     }
 
@@ -3773,6 +3912,7 @@ impl App {
         self.find_open = false;
         self.find_matches.clear();
         self.find_cur = 0;
+        self.find_anchor = None;
         self.invalidate();
     }
 
@@ -3786,6 +3926,9 @@ impl App {
             return;
         }
         self.find_open = true;
+        self.find_anchor = None;
+        // В пустом поле каретка слева; сохранённый запрос открываем с конца.
+        self.find_caret_pos = self.find_query.len();
         self.set_caret_timer(true);
         self.find_query_changed();
     }
@@ -3887,6 +4030,193 @@ impl App {
         self.diff_jump = false;
     }
 
+    /// Выделение в поле поиска: (начало, конец) в байтах запроса.
+    fn find_sel_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.find_anchor?;
+        let len = self.find_query.len();
+        let a = anchor.min(len);
+        let b = self.find_caret_pos.min(len);
+        if a == b {
+            None
+        } else {
+            Some((a.min(b), a.max(b)))
+        }
+    }
+
+    /// Поставить каретку; `shift` расширяет выделение от прежней позиции.
+    fn find_set_caret(&mut self, pos: usize, shift: bool) {
+        let len = self.find_query.len();
+        let pos = pos.min(len);
+        if shift {
+            if self.find_anchor.is_none() {
+                self.find_anchor = Some(self.find_caret_pos.min(len));
+            }
+        } else {
+            self.find_anchor = None;
+        }
+        self.find_caret_pos = pos;
+        self.find_caret = true;
+        self.invalidate();
+    }
+
+    /// Вставить текст вместо выделения (или в позицию каретки).
+    fn find_replace(&mut self, text: &str) {
+        let (a, b) = self
+            .find_sel_range()
+            .unwrap_or((self.find_caret_pos, self.find_caret_pos));
+        let len = self.find_query.len();
+        let a = a.min(len);
+        let b = b.min(len);
+        self.find_query.replace_range(a..b, text);
+        self.find_caret_pos = a + text.len();
+        self.find_anchor = None;
+        self.find_caret = true;
+        self.find_query_changed();
+    }
+
+    fn find_backspace(&mut self) {
+        if self.find_sel_range().is_some() {
+            self.find_replace("");
+            return;
+        }
+        if self.find_caret_pos == 0 {
+            return;
+        }
+        let prev = self.find_query[..self.find_caret_pos]
+            .chars()
+            .next_back()
+            .map(|c| self.find_caret_pos - c.len_utf8())
+            .unwrap_or(0);
+        self.find_query.replace_range(prev..self.find_caret_pos, "");
+        self.find_caret_pos = prev;
+        self.find_anchor = None;
+        self.find_caret = true;
+        self.find_query_changed();
+    }
+
+    fn find_delete_forward(&mut self) {
+        if self.find_sel_range().is_some() {
+            self.find_replace("");
+            return;
+        }
+        let len = self.find_query.len();
+        if self.find_caret_pos >= len {
+            return;
+        }
+        let next = self.find_query[self.find_caret_pos..]
+            .chars()
+            .next()
+            .map(|c| self.find_caret_pos + c.len_utf8())
+            .unwrap_or(len);
+        self.find_query.replace_range(self.find_caret_pos..next, "");
+        self.find_anchor = None;
+        self.find_caret = true;
+        self.find_query_changed();
+    }
+
+    fn find_word_left(&self, mut pos: usize) -> usize {
+        let q = &self.find_query;
+        while pos > 0 {
+            let c = q[..pos].chars().next_back().unwrap();
+            if !is_word_char(c) {
+                break;
+            }
+            pos -= c.len_utf8();
+        }
+        while pos > 0 {
+            let c = q[..pos].chars().next_back().unwrap();
+            if is_word_char(c) {
+                break;
+            }
+            pos -= c.len_utf8();
+        }
+        pos
+    }
+
+    fn find_word_right(&self, mut pos: usize) -> usize {
+        let q = &self.find_query;
+        let len = q.len();
+        while pos < len {
+            let c = q[pos..].chars().next().unwrap();
+            if !is_word_char(c) {
+                break;
+            }
+            pos += c.len_utf8();
+        }
+        while pos < len {
+            let c = q[pos..].chars().next().unwrap();
+            if is_word_char(c) {
+                break;
+            }
+            pos += c.len_utf8();
+        }
+        pos
+    }
+
+    fn find_prev_char(&self, pos: usize) -> usize {
+        let pos = pos.min(self.find_query.len());
+        self.find_query[..pos]
+            .chars()
+            .next_back()
+            .map(|c| pos - c.len_utf8())
+            .unwrap_or(0)
+    }
+
+    fn find_next_char(&self, pos: usize) -> usize {
+        let len = self.find_query.len();
+        let pos = pos.min(len);
+        self.find_query[pos..]
+            .chars()
+            .next()
+            .map(|c| pos + c.len_utf8())
+            .unwrap_or(len)
+    }
+
+    fn find_select_all(&mut self) {
+        self.find_anchor = Some(0);
+        self.find_caret_pos = self.find_query.len();
+        self.find_caret = true;
+        self.invalidate();
+    }
+
+    fn find_copy(&self) {
+        if let Some((a, b)) = self.find_sel_range() {
+            copy_text(&self.find_query[a..b]);
+        }
+    }
+
+    fn find_cut(&mut self) {
+        if self.find_sel_range().is_some() {
+            self.find_copy();
+            self.find_replace("");
+        }
+    }
+
+    fn find_paste(&mut self) {
+        if let Some(text) = clipboard_text() {
+            let one_line: String = text
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .collect();
+            if !one_line.is_empty() {
+                self.find_replace(&one_line);
+            }
+        }
+    }
+
+    /// Байтовая позиция в запросе по координате X внутри поля поиска.
+    fn find_pos_from_x(&self, x: i32) -> usize {
+        let inner = self.find_inner;
+        let len = self.find_query.len();
+        if inner.w <= 0 {
+            return self.find_caret_pos.min(len);
+        }
+        let cw = self.diff_cw.max(1);
+        let local = (x - inner.x + self.find_scroll).max(0);
+        let cells = local / cw;
+        byte_at_cells(&self.find_query, 0, len, cells)
+    }
+
     pub fn on_key(&mut self, vk: usize) {
         if self.menu.is_some() {
             if vk == VK_ESCAPE {
@@ -3897,24 +4227,85 @@ impl App {
         }
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
-        // Ctrl+C — копировать выделение diff, иначе путь открытого файла.
-        if vk == VK_C && ctrl {
-            self.copy_diff_selection();
-            return;
-        }
         // Ctrl+F — панель поиска (только когда файл действительно открыт).
         if vk == VK_F && ctrl {
             self.toggle_find();
             return;
         }
         if self.find_open {
-            // В режиме поиска не даём стрелкам уводить выбор коммита и закрывать
-            // diff: обрабатываем только навигацию по совпадениям и выход.
-            if vk == VK_ESCAPE {
-                self.close_find();
-            } else if vk == VK_RETURN || vk == VK_F3 {
-                self.find_step(!shift);
+            // Пока открыт поиск, клавиатура работает с его текстом: каретка,
+            // выделение (Shift+Home/End/стрелки) и стандартные Ctrl-комбинации.
+            if ctrl {
+                match vk {
+                    VK_A => {
+                        self.find_select_all();
+                        return;
+                    }
+                    VK_C => {
+                        self.find_copy();
+                        return;
+                    }
+                    VK_X => {
+                        self.find_cut();
+                        return;
+                    }
+                    VK_V => {
+                        self.find_paste();
+                        return;
+                    }
+                    VK_LEFT => {
+                        let p = self.find_word_left(self.find_caret_pos);
+                        self.find_set_caret(p, shift);
+                        return;
+                    }
+                    VK_RIGHT => {
+                        let p = self.find_word_right(self.find_caret_pos);
+                        self.find_set_caret(p, shift);
+                        return;
+                    }
+                    _ => {}
+                }
             }
+            match vk {
+                VK_ESCAPE => self.close_find(),
+                VK_RETURN | VK_F3 => self.find_step(!shift),
+                VK_HOME => self.find_set_caret(0, shift),
+                VK_END => {
+                    let len = self.find_query.len();
+                    self.find_set_caret(len, shift);
+                }
+                VK_LEFT => {
+                    let pos = if !shift {
+                        if let Some((a, _)) = self.find_sel_range() {
+                            a
+                        } else {
+                            self.find_prev_char(self.find_caret_pos)
+                        }
+                    } else {
+                        self.find_prev_char(self.find_caret_pos)
+                    };
+                    self.find_set_caret(pos, shift);
+                }
+                VK_RIGHT => {
+                    let pos = if !shift {
+                        if let Some((_, b)) = self.find_sel_range() {
+                            b
+                        } else {
+                            self.find_next_char(self.find_caret_pos)
+                        }
+                    } else {
+                        self.find_next_char(self.find_caret_pos)
+                    };
+                    self.find_set_caret(pos, shift);
+                }
+                VK_DELETE => self.find_delete_forward(),
+                _ => {}
+            }
+            return;
+        }
+        // Ctrl+C — копировать выделение diff, иначе путь открытого файла.
+        if vk == VK_C && ctrl {
+            self.copy_diff_selection();
             return;
         }
         let n = self.commits.len();
@@ -3969,9 +4360,7 @@ impl App {
         // Любой ввод снова показывает каретку, не дожидаясь такта таймера.
         self.find_caret = true;
         if ch == 0x08 {
-            if self.find_query.pop().is_some() {
-                self.find_query_changed();
-            }
+            self.find_backspace();
             return;
         }
         if ch < 0x20 || ch == 0x7F {
@@ -3979,8 +4368,8 @@ impl App {
         }
         // Суррогатные единицы не собираем: ввод идёт по одному UTF-16 символу.
         if let Some(c) = char::from_u32(ch as u32) {
-            self.find_query.push(c);
-            self.find_query_changed();
+            let mut buf = [0u8; 4];
+            self.find_replace(c.encode_utf8(&mut buf));
         }
     }
 
@@ -3989,6 +4378,7 @@ impl App {
             Hover::SplitDiff => IDC_SIZEWE,
             Hover::BtnOpen
             | Hover::BtnRefresh
+            | Hover::BtnSettings
             | Hover::BtnMin
             | Hover::BtnMax
             | Hover::BtnClose
@@ -4018,6 +4408,7 @@ impl App {
             self.hit_test(x, y),
             Hover::BtnOpen
                 | Hover::BtnRefresh
+                | Hover::BtnSettings
                 | Hover::BtnMin
                 | Hover::BtnMax
                 | Hover::BtnClose
@@ -4048,12 +4439,14 @@ impl App {
                 id: CTX_COPY,
                 label: "Копировать".into(),
                 enabled: self.diff_sel_nonempty(),
+                checked: false,
             });
-            items.push(MenuItem { id: 0, label: String::new(), enabled: false });
+            items.push(MenuItem { id: 0, label: String::new(), enabled: false, checked: false });
             items.push(MenuItem {
                 id: CTX_SELECT_ALL,
                 label: "Выделить всё".into(),
                 enabled: self.diff.as_ref().is_some_and(|d| !d.lines.is_empty()),
+                checked: false,
             });
         } else if let Hover::Row(i) = hit {
             row = Some(i);
@@ -4061,11 +4454,13 @@ impl App {
                 id: CTX_COMMIT_ID,
                 label: "Копировать ID коммита".into(),
                 enabled: true,
+                checked: false,
             });
             items.push(MenuItem {
                 id: CTX_COMMIT_MSG,
                 label: "Копировать сообщение".into(),
                 enabled: true,
+                checked: false,
             });
         } else if let Hover::FileRow(i) = hit {
             file = Some(i);
@@ -4073,6 +4468,7 @@ impl App {
                 id: CTX_FILE_PATH,
                 label: "Копировать путь файла".into(),
                 enabled: true,
+                checked: false,
             });
         } else {
             return true;
@@ -4087,25 +4483,66 @@ impl App {
             hot: None,
             row,
             file,
+            checkable: false,
         });
         self.invalidate();
         true
+    }
+
+    /// Меню настроек у шестерёнки. Отметки берутся из текущего состояния,
+    /// поэтому после каждой команды меню пересобирается.
+    fn open_settings_menu(&mut self, x: i32, y: i32) {
+        let item = |id: u32, label: &str, checked: bool| MenuItem {
+            id,
+            label: label.into(),
+            enabled: true,
+            checked,
+        };
+        let items = vec![
+            item(CTX_SET_WRAP, "Перенос строк в diff", self.wrap),
+            item(CTX_SET_SYNTAX, "Подсветка синтаксиса", self.syntax),
+            item(CTX_SET_MINIMAP, "Миникарта в diff", self.minimap),
+            item(CTX_SET_TOOLTIPS, "Подсказки коммитов", self.show_tooltips),
+            MenuItem { id: 0, label: String::new(), enabled: false, checked: false },
+            item(CTX_SET_RESET_DIFF, "Сбросить ширину diff", false),
+            item(CTX_SET_DEFAULTS, "Настройки по умолчанию", false),
+        ];
+        self.menu = Some(MenuState {
+            x,
+            y,
+            items,
+            rect: Rect::new(x, y, 0, 0),
+            rows: Vec::new(),
+            hot: None,
+            row: None,
+            file: None,
+            checkable: true,
+        });
+        self.invalidate();
     }
 
     /// Клик при открытом меню: попадание в пункт выполняет команду, любой
     /// другой клик просто закрывает меню.
     fn menu_click(&mut self, x: i32, y: i32) {
         let Some(m) = self.menu.take() else { return };
+        let mut keep = false;
+        let (mx, my) = (m.x, m.y);
         if m.rect.contains(x, y) {
             for (idx, item) in m.items.iter().enumerate() {
                 let inside = m.rows.get(idx).is_some_and(|r| r.contains(x, y));
                 if item.id != 0 && inside {
                     if item.enabled {
                         self.run_menu_cmd(item.id, m.row, m.file);
+                        keep = m.checkable;
                     }
                     break;
                 }
             }
+        }
+        // Меню настроек не закрывается после переключения — так удобнее
+        // менять несколько параметров подряд; обновляем отметки.
+        if keep {
+            self.open_settings_menu(mx, my);
         }
         self.invalidate();
     }
@@ -4135,6 +4572,40 @@ impl App {
                     copy_text(&path);
                 }
             }
+            CTX_SET_WRAP => self.toggle_diff_wrap(),
+            CTX_SET_SYNTAX => {
+                self.syntax = !self.syntax;
+                self.save_settings();
+                self.invalidate();
+            }
+            CTX_SET_MINIMAP => {
+                self.minimap = !self.minimap;
+                self.save_settings();
+                self.invalidate();
+            }
+            CTX_SET_TOOLTIPS => {
+                self.show_tooltips = !self.show_tooltips;
+                if !self.show_tooltips {
+                    self.clear_tooltip();
+                }
+                self.save_settings();
+                self.invalidate();
+            }
+            CTX_SET_RESET_DIFF => {
+                self.diff_w = 0.0;
+                self.invalidate();
+            }
+            CTX_SET_DEFAULTS => {
+                let d = util::Settings::default();
+                self.wrap = d.wrap;
+                self.syntax = d.syntax;
+                self.minimap = d.minimap;
+                self.show_tooltips = d.tooltips;
+                self.diff_hscroll = 0;
+                self.clear_tooltip();
+                self.save_settings();
+                self.invalidate();
+            }
             _ => {}
         }
     }
@@ -4162,13 +4633,21 @@ impl App {
         let top_pad = self.s(6.0);
         let base_w = self.s(140.0);
         let base_h = self.s(12.0);
+        let check_w = if self.menu.as_ref().is_some_and(|m| m.checkable) {
+            self.s(20.0)
+        } else {
+            0
+        };
+        let check_off = self.s(2.0);
+        let check_tick = self.s(4.0);
+        let check_len = self.s(10.0);
 
         let Some(m) = self.menu.as_mut() else { return };
         let mut w = base_w;
         let mut h = base_h;
         for item in &m.items {
             if item.id != 0 {
-                w = w.max(p.text_width(&item.label, font) + pad * 2);
+                w = w.max(p.text_width(&item.label, font) + pad * 2 + check_w);
             }
             h += if item.id == 0 { sep_h } else { item_h };
         }
@@ -4208,9 +4687,36 @@ impl App {
                     BTN_HOVER,
                 );
             }
+            if item.checked {
+                // Галочка слева, текст сдвинут на её колонку.
+                let cx = r.x + pad + check_off;
+                let cy = r.y + r.h / 2;
+                let c = if item.enabled { ACCENT } else { TEXT_FAINT };
+                p.line(
+                    cx as f32,
+                    cy as f32,
+                    (cx + check_tick) as f32,
+                    (cy + check_tick) as f32,
+                    1.6,
+                    c,
+                );
+                p.line(
+                    (cx + check_tick) as f32,
+                    (cy + check_tick) as f32,
+                    (cx + check_len) as f32,
+                    (cy - check_tick) as f32,
+                    1.6,
+                    c,
+                );
+            }
             p.text(
                 &item.label,
-                Rect::new(r.x + pad, r.y, (r.w - pad * 2).max(0), r.h),
+                Rect::new(
+                    r.x + pad + check_w,
+                    r.y,
+                    (r.w - pad * 2 - check_w).max(0),
+                    r.h,
+                ),
                 if item.enabled { TEXT } else { TEXT_FAINT },
                 font,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
@@ -4310,6 +4816,30 @@ fn draw_chevron(p: &mut Painter, r: Rect, up: bool, color: u32, u: i32) {
     let dy = if up { 1.0 } else { -1.0 };
     p.line(cx - w, cy + h * 0.5 * dy, cx, cy - h * 0.5 * dy, 1.4, color);
     p.line(cx, cy - h * 0.5 * dy, cx + w, cy + h * 0.5 * dy, 1.4, color);
+}
+
+/// Шестерёнка для меню настроек: диск с отверстием и восемь зубцов. Отверстие
+/// закрашивается цветом фона кнопки, поэтому значок работает и на подсветке.
+fn draw_gear(p: &mut Painter, cx: i32, cy: i32, r: i32, color: u32, bg: u32) {
+    if r < 3 {
+        return;
+    }
+    let r = r as f32;
+    let inner = r * 0.64;
+    let tooth = (r * 0.34).max(1.5);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        p.line(
+            cx as f32 + a.cos() * inner,
+            cy as f32 + a.sin() * inner,
+            cx as f32 + a.cos() * r,
+            cy as f32 + a.sin() * r,
+            tooth,
+            color,
+        );
+    }
+    p.circle(cx as f32, cy as f32, inner * 0.94, color);
+    p.circle(cx as f32, cy as f32, (inner * 0.42).max(1.2), bg);
 }
 
 /// Нарисовать фрагменты строки, осветляя выбранные символы: в редакторах
@@ -4416,6 +4946,10 @@ fn draw_run(
 
 fn is_space(b: u8) -> bool {
     b == b' ' || b == b'\t'
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// Ширина символа в «клетках» моноширинного шрифта.

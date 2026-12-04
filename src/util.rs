@@ -115,3 +115,47 @@ pub fn save_last_repo(path: &str) {
         let _ = std::fs::write(dir.join("last_repo.txt"), path);
     }
 }
+
+/// Настройки интерфейса. Хранятся простым текстом в `%APPDATA%\EasyGit`;
+/// неизвестные ключи игнорируются, поэтому файл можно править руками.
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub wrap: bool,
+    pub syntax: bool,
+    pub minimap: bool,
+    pub tooltips: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { wrap: true, syntax: true, minimap: true, tooltips: true }
+    }
+}
+
+pub fn load_settings() -> Settings {
+    let mut s = Settings::default();
+    let Some(dir) = appdata_dir() else { return s };
+    let Ok(text) = std::fs::read_to_string(dir.join("settings.txt")) else { return s };
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let on = matches!(value.trim(), "1" | "true" | "on");
+        match key.trim() {
+            "wrap" => s.wrap = on,
+            "syntax" => s.syntax = on,
+            "minimap" => s.minimap = on,
+            "tooltips" => s.tooltips = on,
+            _ => {}
+        }
+    }
+    s
+}
+
+pub fn save_settings(s: &Settings) {
+    if let Some(dir) = appdata_dir() {
+        let text = format!(
+            "wrap={}\nsyntax={}\nminimap={}\ntooltips={}\n",
+            s.wrap as u8, s.syntax as u8, s.minimap as u8, s.tooltips as u8
+        );
+        let _ = std::fs::write(dir.join("settings.txt"), text);
+    }
+}

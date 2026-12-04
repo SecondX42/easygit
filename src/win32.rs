@@ -252,10 +252,16 @@ pub const DWMWCP_ROUND: i32 = 2;
 pub const VK_SHIFT: usize = 0x10;
 pub const VK_CONTROL: usize = 0x11;
 pub const VK_RETURN: usize = 0x0D;
+pub const VK_A: usize = 0x41;
 pub const VK_C: usize = 0x43;
 pub const VK_F: usize = 0x46;
+pub const VK_V: usize = 0x56;
+pub const VK_X: usize = 0x58;
 pub const VK_HOME: usize = 0x24;
 pub const VK_END: usize = 0x23;
+pub const VK_LEFT: usize = 0x25;
+pub const VK_RIGHT: usize = 0x27;
+pub const VK_DELETE: usize = 0x2E;
 pub const VK_UP: usize = 0x26;
 pub const VK_DOWN: usize = 0x28;
 pub const VK_PRIOR: usize = 0x21;
@@ -413,6 +419,7 @@ extern "system" {
     pub fn OpenClipboard(hwnd: HWND) -> BOOL;
     pub fn EmptyClipboard() -> BOOL;
     pub fn SetClipboardData(fmt: UINT, mem: isize) -> isize;
+    pub fn GetClipboardData(fmt: UINT) -> isize;
     pub fn CloseClipboard() -> BOOL;
     pub fn GetKeyState(vk: i32) -> i16;
     pub fn CreatePopupMenu() -> HMENU;
@@ -626,5 +633,34 @@ pub fn copy_text(text: &str) {
             }
         }
         CloseClipboard();
+    }
+}
+
+/// Прочитать текст из буфера обмена (UTF-16). Только для однострочного
+/// поиска: переводы строк заменяются пробелами вызывающей стороной.
+pub fn clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(HWND::NULL) == 0 {
+            return None;
+        }
+        let mem = GetClipboardData(CF_UNICODETEXT);
+        if mem == 0 {
+            CloseClipboard();
+            return None;
+        }
+        let src = GlobalLock(mem);
+        if src.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let ptr = src as *const u16;
+        let mut len = 0usize;
+        while len < 1_000_000 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        GlobalUnlock(mem);
+        CloseClipboard();
+        Some(text)
     }
 }
