@@ -2563,18 +2563,20 @@ impl App {
             let avail = (info_right - pane.x - pad).max(0);
             let name = file_name(path);
             let dir = &path[..path.len().saturating_sub(name.len())];
-            let line_y = g.diff_head.y + self.s(2.0);
-            let line_h = (g.diff_head.h - self.s(4.0)).max(1);
+            let line_y = g.diff_head.y + self.s(5.0);
+            let line_h = self.s(26.0);
             let name_font = self.fonts.h1;
             let dir_font = self.fonts.title;
             let name_w = p.text_width(&name, name_font);
+            // Оба текста прижимаем к низу общей строки: имя крупнее, но
+            // нижние края (и базовая линия) совпадают.
             let show_name = |p: &mut Painter, x: i32, w: i32| {
                 p.text(
                     &name,
                     Rect::new(x, line_y, w.max(0), line_h),
                     TEXT,
                     name_font,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    DT_LEFT | DT_SINGLELINE | DT_BOTTOM | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             };
             if dir.is_empty() || name_w >= avail {
@@ -2594,7 +2596,7 @@ impl App {
                             Rect::new(pane.x + pad, line_y, dir_max, line_h),
                             TEXT_FAINT,
                             dir_font,
-                            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                            DT_LEFT | DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX,
                         );
                         p.text_width(&shown, dir_font)
                     };
