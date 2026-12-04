@@ -1560,7 +1560,7 @@ impl App {
                 Rect::new(img_prev.x - self.s(4.0) - self.s(66.0), img_y, self.s(66.0), img_h);
             zoom_anchor = img_frame_label.x - self.s(4.0);
         }
-        let img_zoom_reset = Rect::new(zoom_anchor - self.s(32.0), img_y, self.s(32.0), img_h);
+        let img_zoom_reset = Rect::new(zoom_anchor - self.s(46.0), img_y, self.s(46.0), img_h);
         let img_zoom_in =
             Rect::new(img_zoom_reset.x - self.s(2.0) - self.s(20.0), img_y, self.s(20.0), img_h);
         let img_zoom_out =
@@ -3973,12 +3973,12 @@ impl App {
         p.line((cx - d) as f32, cy as f32, (cx + d) as f32, cy as f32, 1.3, col);
         p.line(cx as f32, (cy - d) as f32, cx as f32, (cy + d) as f32, 1.3, col);
 
-        // Сброс к «вписать» (1.0).
+        // Сброс зума к режиму «вписать в область» (zoom = 1.0).
         if self.hover == Hover::BtnImgReset {
             p.round(g.img_zoom_reset, rad, BTN_HOVER);
         }
         p.text(
-            "1:1",
+            "вписать",
             g.img_zoom_reset,
             if self.hover == Hover::BtnImgReset || img.zoom > 1.0001 {
                 TEXT
