@@ -17,15 +17,16 @@ const LIMIT: usize = 4000;
 const WM_JOB: UINT = WM_APP + 1;
 const TIMER_TOOLTIP: usize = 1;
 const TIMER_ANIM: usize = 2;
+const TIMER_CACHE: usize = 3;
 /// Задержка перед показом тела коммита (мс).
 const TOOLTIP_DELAY: UINT = 700;
 /// Период анимации GIF: кадры обычно 50–100 мс, 25 мс достаточно точно.
 const ANIM_TICK: UINT = 25;
+/// Как часто подчищать просроченный кеш diff (мс).
+const CACHE_TICK: UINT = 10_000;
 
 /// Команды контекстного меню.
 const CTX_COPY: u32 = 1;
-const CTX_COPY_LINE: u32 = 2;
-const CTX_COPY_PATH: u32 = 3;
 const CTX_SELECT_ALL: u32 = 4;
 const CTX_COMMIT_ID: u32 = 5;
 const CTX_COMMIT_MSG: u32 = 6;
@@ -75,6 +76,8 @@ enum Hover {
     BtnDiffClose,
     BtnDiffWrap,
     BtnFindClose,
+    FindPrev,
+    FindNext,
     SplitDiff,
     ThumbMain,
     ThumbDiff,
@@ -102,6 +105,30 @@ struct DiffRun {
     syn: Syn,
     x: i32,
     y: i32,
+}
+
+/// Позиция в тексте diff: индекс строки и байтовое смещение в ней.
+type DiffPos = (usize, usize);
+
+struct MenuItem {
+    id: u32,
+    label: String,
+    enabled: bool,
+}
+
+/// Собственное контекстное меню в стиле приложения (нативное светлое
+/// выбивается из тёмной темы).
+struct MenuState {
+    x: i32,
+    y: i32,
+    items: Vec<MenuItem>,
+    /// Прямоугольник меню и строк; у разделителей высота нулевая.
+    rect: Rect,
+    rows: Vec<Rect>,
+    hot: Option<usize>,
+    /// Цель команд: строка истории или файл раскрытого коммита.
+    row: Option<usize>,
+    file: Option<usize>,
 }
 
 /// Один кадр: GDI+ Bitmap поверх собственного BGRA-буфера.
@@ -251,6 +278,8 @@ struct Geom {
     /// Панель поиска по diff; нулевой высоты, когда закрыта.
     diff_find: Rect,
     diff_find_close: Rect,
+    find_prev: Rect,
+    find_next: Rect,
     diff_body: Rect,
     split_diff: Rect,
     btn_diff_close: Rect,
@@ -301,6 +330,8 @@ pub struct App {
     wrap: bool,
     /// Горизонтальный сдвиг текста diff, логические px.
     diff_hscroll: i32,
+    /// Ширина клетки моноширинного шрифта (для попадания мышью в символ).
+    diff_cw: i32,
     /// Ширина самой длинной строки diff (px) для границы прокрутки.
     diff_content_w: i32,
     /// 0 — ширина по умолчанию (доля окна), иначе — выбранная пользователем.
@@ -320,10 +351,10 @@ pub struct App {
     diff_gen: u64,
     /// Прокрутить к первой правке после загрузки diff (файл показан целиком).
     diff_jump: bool,
-    /// Выделение строк diff: (первая, последняя включительно).
-    diff_sel: Option<(usize, usize)>,
-    /// Строка, с которой начали выделение (для Shift+клика и протяжки).
-    diff_anchor: Option<usize>,
+    /// Выделение текста diff: (начало, конец) в байтовых позициях.
+    diff_sel: Option<(DiffPos, DiffPos)>,
+    /// Позиция, с которой начали выделение (Shift+клик и протяжка).
+    diff_anchor: Option<DiffPos>,
 
     /// Inline-поиск по тексту открытого diff.
     find_open: bool,
@@ -347,6 +378,10 @@ pub struct App {
     hover: Hover,
     drag: Option<Drag>,
     tracking: bool,
+    /// Открытое собственное контекстное меню.
+    menu: Option<MenuState>,
+    /// Включён ли таймер подчистки кеша diff.
+    cache_timer_on: bool,
 
     tx: Sender<JobResult>,
     rx: Receiver<JobResult>,
@@ -394,6 +429,7 @@ impl App {
             diff_scroll: 0.0,
             wrap: true,
             diff_hscroll: 0,
+            diff_cw: 0,
             diff_content_w: 0,
             diff_w: 0.0,
             diff_heights: Vec::new(),
@@ -426,6 +462,8 @@ impl App {
             hover: Hover::None,
             drag: None,
             tracking: false,
+            menu: None,
+            cache_timer_on: false,
             tx,
             rx,
             status: String::new(),
@@ -751,6 +789,18 @@ impl App {
         self.set_anim(on);
     }
 
+    /// Кеш diff чистится по таймеру: иначе картинки висят в памяти, пока
+    /// приложение открыто, даже если им давно никто не пользуется.
+    fn ensure_cache_timer(&mut self) {
+        if self.cache_timer_on {
+            return;
+        }
+        self.cache_timer_on = true;
+        unsafe {
+            SetTimer(self.hwnd, TIMER_CACHE, CACHE_TICK, std::ptr::null());
+        }
+    }
+
     pub fn on_job(&mut self) {
         while let Ok(res) = self.rx.try_recv() {
             match res {
@@ -850,6 +900,7 @@ impl App {
                     }
                     if let Ok(d) = &res {
                         self.diff_cache.insert(&hash, &path, old_path.as_deref(), d.clone());
+                        self.ensure_cache_timer();
                     }
                     self.apply_diff(res);
                 }
@@ -976,6 +1027,13 @@ impl App {
             self.s(20.0),
             self.s(18.0),
         );
+        let find_next = Rect::new(
+            diff_find_close.x - self.s(21.0),
+            diff_find_close.y,
+            self.s(19.0),
+            self.s(18.0),
+        );
+        let find_prev = Rect::new(find_next.x - self.s(21.0), find_next.y, self.s(19.0), self.s(18.0));
         let diff_body = Rect::new(
             diff.x,
             diff.y + diff_head_h + find_h,
@@ -1012,6 +1070,8 @@ impl App {
             diff_head,
             diff_find,
             diff_find_close,
+            find_prev,
+            find_next,
             diff_body,
             split_diff,
             btn_diff_close,
@@ -1084,20 +1144,93 @@ impl App {
         self.diff_hscroll = (ratio.clamp(0.0, 1.0) * max as f32).round() as i32;
     }
 
+    /// Сдвиг текста по горизонтали в физических px (с ограничением).
+    fn diff_hx(&self, body: Rect) -> i32 {
+        self.s(self.diff_hscroll as f32)
+            .min((self.diff_content_w - self.diff_text_w(body)).max(0))
+    }
+
     /// Выделение, приведённое к границам текущего diff.
-    fn diff_sel_range(&self) -> Option<(usize, usize)> {
-        let (a, b) = self.diff_sel?;
+    fn diff_sel_ordered(&self) -> Option<(DiffPos, DiffPos)> {
+        let (p, q) = self.diff_sel?;
         let n = self.diff.as_ref().map(|d| d.lines.len()).unwrap_or(0);
         if n == 0 {
             return None;
         }
-        let a = a.min(n - 1);
-        let b = b.min(n - 1);
-        Some((a.min(b), a.max(b)))
+        let clamp = |pos: DiffPos| -> DiffPos {
+            let line = pos.0.min(n - 1);
+            let len = self.diff.as_ref().map(|d| d.lines[line].text.len()).unwrap_or(0);
+            (line, pos.1.min(len))
+        };
+        let p = clamp(p);
+        let q = clamp(q);
+        Some(if p <= q { (p, q) } else { (q, p) })
     }
 
-    fn diff_line_selected(&self, i: usize) -> bool {
-        self.diff_sel_range().is_some_and(|(a, b)| i >= a && i <= b)
+    fn diff_sel_nonempty(&self) -> bool {
+        self.diff_sel_ordered().is_some_and(|(a, b)| a != b)
+    }
+
+    /// Байтовый диапазон выделения внутри строки `i` (если она выделена).
+    fn diff_sel_parts(&self, i: usize) -> Option<(usize, usize)> {
+        let ((sl, sb), (el, eb)) = self.diff_sel_ordered()?;
+        if i < sl || i > el {
+            return None;
+        }
+        let len = self.diff.as_ref()?.lines.get(i)?.text.len();
+        let a = if i == sl { sb } else { 0 };
+        let b = if i == el { eb } else { len };
+        Some((a.min(len), b.min(len)))
+    }
+
+    /// Верх строки diff в клиентских координатах.
+    fn diff_line_top(&self, i: usize) -> i32 {
+        let body = self.geom().diff_body;
+        let mut top = body.y + self.s(4.0) - self.diff_scroll.round() as i32;
+        let n = i.min(self.diff_heights.len());
+        for &h in &self.diff_heights[..n] {
+            top += h;
+        }
+        top
+    }
+
+    /// Позиция текста под точкой: строка и байтовое смещение, с учётом
+    /// переноса, горизонтальной прокрутки и раскладки фрагментов.
+    fn diff_pos_at(&self, x: i32, y: i32) -> Option<DiffPos> {
+        let body = self.geom().diff_body;
+        if !body.contains(x, y) {
+            return None;
+        }
+        let d = self.diff.as_ref()?;
+        let i = self.diff_line_at_y(y)?;
+        let line = d.lines.get(i)?;
+        let line_h = self.s(16.0).max(1);
+        let top = self.diff_line_top(i);
+        let sub = ((y - top).max(0) / line_h) as i32;
+        let cw = self.diff_cw.max(1);
+        let (rs, rn) = self.diff_line_runs.get(i).copied().unwrap_or((0, 0));
+        let runs = &self.diff_runs[rs as usize..(rs + rn) as usize];
+        let text_x = body.x + self.s(82.0);
+        let local = x - text_x + self.diff_hx(body);
+        let row_y = sub * line_h;
+        let mut last_end: Option<usize> = None;
+        for run in runs.iter().filter(|r| r.y == row_y) {
+            let sx = run.x;
+            let ex = sx + cells_width(&line.text[run.start as usize..run.end as usize], cw);
+            if local < sx {
+                return Some((i, run.start as usize));
+            }
+            if local < ex {
+                let cells = ((local - sx) / cw).max(0);
+                let off = byte_at_cells(&line.text, run.start as usize, run.end as usize, cells);
+                return Some((i, off));
+            }
+            last_end = Some(run.end as usize);
+        }
+        if let Some(end) = last_end {
+            return Some((i, end));
+        }
+        Some((i, if sub == 0 { 0 } else { line.text.len() }))
     }
 
     /// Экранный X начала фрагмента строки с учётом горизонтальной прокрутки.
@@ -1122,14 +1255,6 @@ impl App {
     }
 
     /// Строка diff под точкой. Миникарта и полоса прокрутки справа не в счёт.
-    fn diff_line_at(&self, x: i32, y: i32) -> Option<usize> {
-        let body = self.geom().diff_body;
-        if !body.contains(x, y) || x >= body.right() - self.s(14.0) {
-            return None;
-        }
-        self.diff_line_at_y(y)
-    }
-
     fn scrollbar(&self, area: Rect, content: f32, scroll: f32) -> Option<(Rect, Rect)> {
         if content <= area.h as f32 || area.h <= 0 {
             return None;
@@ -1207,6 +1332,12 @@ impl App {
             }
             if g.diff_find.h > 0 && g.diff_find_close.contains(x, y) {
                 return Hover::BtnFindClose;
+            }
+            if g.diff_find.h > 0 && g.find_prev.contains(x, y) {
+                return Hover::FindPrev;
+            }
+            if g.diff_find.h > 0 && g.find_next.contains(x, y) {
+                return Hover::FindNext;
             }
             if g.diff.contains(x, y) {
                 if let Some((track, _)) = self.hscrollbar(g.diff_body) {
@@ -1356,6 +1487,7 @@ impl App {
         self.draw_footer(p, &g);
         self.draw_splitters(p, &g);
         self.draw_tooltip(p);
+        self.draw_menu(p);
     }
 
     fn draw_header(&self, p: &mut Painter, g: &Geom) {
@@ -2109,6 +2241,7 @@ impl App {
         // Consolas моноширинный: одной мерки хватает, дальше всё считается в
         // «клетках» без вызовов GDI на каждое слово.
         let cw = (p.measure("0000000000", self.fonts.mono_small) / 10).max(1);
+        self.diff_cw = cw;
         let line_h = self.s(16.0).max(1);
 
         let mut old_state = highlight::State::Normal;
@@ -2162,8 +2295,8 @@ impl App {
         self.diff_runs = runs;
     }
 
-    /// Панель поиска: подпись, поле запроса, счётчик совпадений и крестик.
-    /// Все фигуры рисуются до текста: GDI+ и GDI нельзя смешивать.
+    /// Панель поиска: индикатор активности, поле запроса, счётчик и стрелки
+    /// перехода между совпадениями. Фигуры рисуются до текста.
     fn draw_diff_find(&self, p: &mut Painter, g: &Geom) {
         let f = g.diff_find;
         if f.h <= 0 {
@@ -2171,42 +2304,72 @@ impl App {
         }
         p.fill(f, PANEL);
         p.fill(Rect::new(f.x, f.bottom() - 1, f.w, 1), LINE);
+        // Активный поиск: акцентная полоса слева и лупа в тон.
+        p.fill(Rect::new(f.x, f.y, self.s(2.0).max(1), f.h), ACCENT);
 
         let pad = self.s(PAD);
-        let label = "Поиск";
-        let label_w = p.text_width(label, self.fonts.small);
+        let icon_cx = f.x + pad + self.s(5.0);
+        let icon_cy = f.y + f.h / 2;
+        p.round_stroke(
+            Rect::new(icon_cx - self.s(4.0), icon_cy - self.s(4.0), self.s(8.0), self.s(8.0)),
+            self.s(4.0) as f32,
+            1.3,
+            ACCENT,
+        );
+        p.line(
+            (icon_cx + self.s(3.0)) as f32,
+            (icon_cy + self.s(3.0)) as f32,
+            (icon_cx + self.s(6.0)) as f32,
+            (icon_cy + self.s(6.0)) as f32,
+            1.3,
+            ACCENT,
+        );
+
         let total = self.find_matches.len();
-        let cur = if total > 0 {
-            self.find_cur.min(total - 1) + 1
-        } else {
-            0
-        };
-        let right = g.diff_find_close.x - self.s(10.0);
+        let cur = if total > 0 { self.find_cur.min(total - 1) + 1 } else { 0 };
+        let counter_right = g.find_prev.x - self.s(8.0);
         let cur_s = cur.to_string();
-        let rest_s = format!("/{total}");
-        let (counter_left, counter_text) = if total == 0 {
-            let text = if self.find_query.is_empty() {
-                "0/0"
-            } else {
-                "нет совпадений"
-            };
-            let w = p.text_width(text, self.fonts.small);
-            (right - w, text)
+        let total_s = format!("/{total}");
+        let counter_left = if total == 0 {
+            counter_right - p.text_width("0/0", self.fonts.small)
         } else {
-            let cw1 = p.text_width(&cur_s, self.fonts.small);
-            let rw = p.text_width(&rest_s, self.fonts.small);
-            (right - cw1 - rw, "")
+            counter_right
+                - p.text_width(&cur_s, self.fonts.small)
+                - p.text_width(&total_s, self.fonts.small)
         };
-        let field_x = f.x + pad + label_w + self.s(10.0);
+
+        let field_x = f.x + pad + self.s(14.0);
         let field = Rect::new(
             field_x,
             f.y + self.s(4.0),
             (counter_left - self.s(10.0) - field_x).max(0),
             (f.h - self.s(8.0)).max(0),
         );
-
         p.round(field, self.s(3.0) as f32, PANEL_2);
-        p.round_stroke(field, self.s(3.0) as f32, 1.0, LINE_SOFT);
+        let field_line = if self.find_query.is_empty() { LINE_SOFT } else { ACCENT };
+        p.round_stroke(field, self.s(3.0) as f32, 1.0, field_line);
+
+        let u = self.s(1.0).max(1);
+        let prev_hot = total > 0 && self.hover == Hover::FindPrev;
+        let next_hot = total > 0 && self.hover == Hover::FindNext;
+        if prev_hot {
+            p.round(g.find_prev, self.s(4.0) as f32, BTN_HOVER);
+        }
+        if next_hot {
+            p.round(g.find_next, self.s(4.0) as f32, BTN_HOVER);
+        }
+        let nav_color = |hot: bool| {
+            if total == 0 {
+                TEXT_FAINT
+            } else if hot {
+                TEXT
+            } else {
+                TEXT_DIM
+            }
+        };
+        draw_chevron(p, g.find_prev, true, nav_color(prev_hot), u);
+        draw_chevron(p, g.find_next, false, nav_color(next_hot), u);
+
         let close_hot = self.hover == Hover::BtnFindClose;
         if close_hot {
             p.round(g.diff_find_close, self.s(4.0) as f32, BTN_HOVER);
@@ -2232,40 +2395,11 @@ impl App {
             cc,
         );
 
-        let inner = field.inset(self.s(6.0));
-        let placeholder = "Поиск по файлу";
-        let ph_w = p.text_width(placeholder, self.fonts.mono_small);
-        let query_w = p.text_width(&self.find_query, self.fonts.mono_small);
-        let query_x = if query_w <= inner.w {
-            inner.x
-        } else {
-            // Запрос длиннее поля: показываем хвост, чтобы был виден ввод.
-            inner.x - (query_w - inner.w)
-        };
-        let caret_x = if self.find_query.is_empty() {
-            (inner.x + ph_w + self.s(2.0)).min(inner.right() - 1)
-        } else if query_w <= inner.w {
-            inner.x + query_w
-        } else {
-            inner.right() - 1
-        };
-        let caret_h = (inner.h - self.s(4.0)).max(1);
-        p.fill(
-            Rect::new(caret_x, inner.y + self.s(2.0), self.s(1.0).max(1), caret_h),
-            ACCENT,
-        );
-
-        p.text(
-            label,
-            Rect::new(f.x + pad, f.y, label_w + 2, f.h),
-            TEXT_FAINT,
-            self.fonts.small,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
+        // Счётчик: текущее совпадение акцентом, всего — приглушённо.
         if total == 0 {
             p.text(
-                counter_text,
-                Rect::new(counter_left, f.y, right - counter_left + 2, f.h),
+                "0/0",
+                Rect::new(counter_left, f.y, counter_right - counter_left + 2, f.h),
                 TEXT_FAINT,
                 self.fonts.small,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -2280,8 +2414,8 @@ impl App {
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             p.text(
-                &rest_s,
-                Rect::new(counter_left + cw1, f.y, right - counter_left - cw1 + 2, f.h),
+                &total_s,
+                Rect::new(counter_left + cw1, f.y, counter_right - counter_left - cw1 + 2, f.h),
                 TEXT_FAINT,
                 self.fonts.small,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -2291,25 +2425,52 @@ impl App {
         if field.w <= 0 || field.h <= 0 {
             return;
         }
-        if self.find_query.is_empty() {
+        let inner = field.inset(self.s(6.0));
+        let placeholder = "Поиск по файлу";
+        let ph_w = p.text_width(placeholder, self.fonts.mono_small);
+        let query = &self.find_query;
+        let query_w = p.text_width(query, self.fonts.mono_small);
+        let caret_w = self.s(2.0).max(1);
+        let avail = (inner.w - caret_w).max(0);
+        // Длинный запрос показываем хвостом: последний символ всегда виден.
+        let query_x = if query_w <= avail {
+            inner.x
+        } else {
+            inner.right() - caret_w - query_w
+        };
+        let saved = p.clip(inner);
+        if query.is_empty() {
             p.text(
                 placeholder,
-                Rect::new(inner.x, inner.y, inner.w, inner.h),
+                Rect::new(inner.x, inner.y, inner.w.max(0), inner.h),
                 TEXT_FAINT,
                 self.fonts.mono_small,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
         } else {
-            let saved = p.clip(field);
             p.text(
-                &self.find_query,
-                Rect::new(query_x, inner.y, query_w.max(1) + 2, inner.h),
+                query,
+                Rect::new(query_x, inner.y, (inner.right() - query_x).max(0), inner.h),
                 TEXT,
                 self.fonts.mono_small,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
-            p.unclip(saved);
         }
+        p.unclip(saved);
+        let caret_x = if query.is_empty() {
+            (inner.x + ph_w + self.s(2.0)).min(inner.right() - caret_w)
+        } else {
+            (query_x + query_w).min(inner.right() - caret_w)
+        };
+        p.fill(
+            Rect::new(
+                caret_x,
+                inner.y + self.s(2.0),
+                caret_w,
+                (inner.h - self.s(4.0)).max(1),
+            ),
+            ACCENT,
+        );
     }
 
     fn draw_diff(&mut self, p: &mut Painter, g: &Geom) {
@@ -2526,8 +2687,7 @@ impl App {
         self.diff_hscroll = self.diff_hscroll.clamp(0, hmax);
         // В координатах отрисовки сдвиг в физических px; округление не должно
         // оставлять пустоту справа.
-        let phys_max = (self.diff_content_w - text_w).max(0);
-        let hx = self.s(self.diff_hscroll as f32).min(phys_max);
+        let hx = self.diff_hx(body);
         let mini = self.mini_rect(body);
         let content = self.diff_content_h();
         let maxs = (content - body.h as f32).max(0.0);
@@ -2572,15 +2732,46 @@ impl App {
                 if let Some(bg) = bg {
                     p.fill(Rect::new(body.x, rr.y, body.w, rr.h), bg);
                 }
-                // Выделение — поверх фона add/del/hunk и на всю ширину панели.
-                if self.diff_line_selected(i) {
-                    p.fill(
-                        Rect::new(body.x, rr.y, body.w, rr.h),
-                        tint(ACCENT, PANEL_2, 0.18),
-                    );
-                }
                 let (rs, rn) = self.diff_line_runs.get(i).copied().unwrap_or((0, 0));
                 let runs = &self.diff_runs[rs as usize..(rs + rn) as usize];
+                // Выделение — только по выбранным символам, поверх фона строки.
+                if let Some((sa, sb)) = self.diff_sel_parts(i) {
+                    if sa == sb {
+                        // Свёрнутое выделение — тонкая каретка в месте клика.
+                        let run = runs
+                            .iter()
+                            .find(|r| (r.start as usize) <= sa && sa <= r.end as usize)
+                            .or_else(|| runs.iter().rev().find(|r| (r.start as usize) <= sa));
+                        let (ry, rx, base) = run
+                            .map(|r| (r.y, r.x, r.start as usize))
+                            .unwrap_or((0, 0, 0));
+                        let x = text_x + rx + cells_width(&line.text[base..sa], cw) - hx;
+                        p.fill(
+                            Rect::new(x.max(text_x), rr.y + ry, self.s(2.0).max(1), first_h),
+                            tint(ACCENT, PANEL_2, 0.55),
+                        );
+                    } else {
+                        for run in runs {
+                            let a = (run.start as usize).max(sa);
+                            let b = (run.end as usize).min(sb);
+                            if a < b {
+                                let x = text_x
+                                    + run.x
+                                    + cells_width(&line.text[run.start as usize..a], cw)
+                                    - hx;
+                                let w = cells_width(&line.text[a..b], cw);
+                                let x0 = x.max(text_x);
+                                let x1 = (x + w).min(text_x + text_w);
+                                if x0 < x1 {
+                                    p.fill(
+                                        Rect::new(x0, rr.y + run.y, x1 - x0, first_h),
+                                        tint(ACCENT, PANEL_2, 0.22),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 let hunk = matches!(line.kind, DiffKind::Hunk | DiffKind::Meta);
                 let nh = first_h.min(rr.h);
                 // Номера строк и маркер всегда на месте: горизонтальная
@@ -2650,9 +2841,9 @@ impl App {
                 while mi < self.find_matches.len() && self.find_matches[mi].0 == i {
                     let (_, ma, mb) = self.find_matches[mi];
                     let color = if mi == self.find_cur {
-                        tint(YELLOW, PANEL_2, 0.38)
+                        tint(YELLOW, PANEL_2, 0.55)
                     } else {
-                        tint(YELLOW, PANEL_2, 0.22)
+                        tint(YELLOW, PANEL_2, 0.30)
                     };
                     for run in runs {
                         let a = (run.start as usize).max(ma).min(line.text.len());
@@ -3080,6 +3271,16 @@ impl App {
 
     /// Сработал таймер: анимация GIF или длительное наведение на коммит.
     pub fn on_timer(&mut self, id: usize) {
+        if id == TIMER_CACHE {
+            self.diff_cache.prune();
+            if self.diff_cache.is_empty() {
+                self.cache_timer_on = false;
+                unsafe {
+                    KillTimer(self.hwnd, TIMER_CACHE);
+                }
+            }
+            return;
+        }
         if id == TIMER_ANIM {
             let now = Instant::now();
             let changed = self.diff_img.as_mut().is_some_and(|img| img.tick(now));
@@ -3126,6 +3327,10 @@ impl App {
     }
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32) {
+        if self.menu.is_some() {
+            self.menu_click(x, y);
+            return;
+        }
         self.clear_tooltip();
         let g = self.geom();
         // Клик вне строк diff снимает выделение (контекстное меню сюда не идёт).
@@ -3156,6 +3361,8 @@ impl App {
             Hover::BtnDiffClose => self.clear_diff(),
             Hover::BtnDiffWrap => self.toggle_diff_wrap(),
             Hover::BtnFindClose => self.close_find(),
+            Hover::FindPrev => self.find_step(false),
+            Hover::FindNext => self.find_step(true),
             Hover::FileRow(i) => {
                 if let Some(f) = self.detail.as_ref().and_then(|d| d.files.get(i)) {
                     let path = f.path.clone();
@@ -3220,11 +3427,11 @@ impl App {
                 }
             }
             Hover::None => {
-                if let Some(i) = self.diff_line_at(x, y) {
+                if let Some(pos) = self.diff_pos_at(x, y) {
                     let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
-                    let anchor = if shift { self.diff_anchor.unwrap_or(i) } else { i };
+                    let anchor = if shift { self.diff_anchor.unwrap_or(pos) } else { pos };
                     self.diff_anchor = Some(anchor);
-                    self.diff_sel = Some((anchor.min(i), anchor.max(i)));
+                    self.diff_sel = Some((anchor, pos));
                     self.drag = Some(Drag::SelectDiff);
                     unsafe {
                         SetCapture(self.hwnd);
@@ -3250,6 +3457,21 @@ impl App {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if let Some(m) = self.menu.as_mut() {
+            let hot = if m.rect.contains(x, y) {
+                m.rows
+                    .iter()
+                    .zip(m.items.iter())
+                    .position(|(r, it)| it.id != 0 && r.contains(x, y))
+            } else {
+                None
+            };
+            if m.hot != hot {
+                m.hot = hot;
+                self.invalidate();
+            }
+            return;
+        }
         if let Some(d) = self.drag {
             let g = self.geom();
             match d {
@@ -3290,8 +3512,18 @@ impl App {
                 Drag::MiniDiff => self.mini_scroll_to(y, &g),
                 Drag::SelectDiff => {
                     if let Some(a) = self.diff_anchor {
-                        if let Some(i) = self.diff_line_at_y(y) {
-                            self.diff_sel = Some((a.min(i), a.max(i)));
+                        let body = g.diff_body;
+                        let pos = if y < body.y {
+                            Some((0usize, 0usize))
+                        } else if y > body.bottom() {
+                            self.diff.as_ref().and_then(|d| {
+                                d.lines.len().checked_sub(1).map(|i| (i, d.lines[i].text.len()))
+                            })
+                        } else {
+                            self.diff_pos_at(x, y)
+                        };
+                        if let Some(pos) = pos {
+                            self.diff_sel = Some((a, pos));
                         }
                     }
                 }
@@ -3337,6 +3569,9 @@ impl App {
     pub fn on_mouse_leave(&mut self) {
         self.tracking = false;
         self.clear_tooltip();
+        if let Some(m) = self.menu.as_mut() {
+            m.hot = None;
+        }
         if self.hover != Hover::None {
             self.hover = Hover::None;
             self.invalidate();
@@ -3365,18 +3600,42 @@ impl App {
         self.invalidate();
     }
 
-    /// Ctrl+C: строки выделения (без префиксов diff), иначе путь файла.
+    /// Наклон колеса (WM_MOUSEHWHEEL) листает diff по горизонтали.
+    pub fn on_hwheel(&mut self, x: i32, y: i32, delta: i32) {
+        self.clear_tooltip();
+        let g = self.geom();
+        if g.diff.h <= 0 || !g.diff.contains(x, y) {
+            return;
+        }
+        if self.wrap || self.diff_img.is_some() {
+            return;
+        }
+        let cw = (self.s(7.0) as f32 / self.scale).round().max(1.0) as i32;
+        let dx = delta * 3 * cw / 120;
+        let max = self.diff_hscroll_max(g.diff_body);
+        self.diff_hscroll = (self.diff_hscroll + dx).clamp(0, max);
+        self.invalidate();
+    }
+
+    /// Ctrl+C: выделенный фрагмент текста, иначе путь файла.
     fn copy_diff_selection(&self) {
-        if let Some((a, b)) = self.diff_sel_range() {
+        if self.diff_sel_nonempty() {
+            let Some(((sl, sb), (el, eb))) = self.diff_sel_ordered() else { return };
             let Some(d) = &self.diff else { return };
             let mut text = String::new();
-            for line in d.lines.iter().take(b + 1).skip(a) {
-                text.push_str(&line.text);
-                text.push_str("\r\n");
+            for i in sl..=el {
+                let line = &d.lines[i];
+                let len = line.text.len();
+                let a = if i == sl { sb.min(len) } else { 0 };
+                let b = if i == el { eb.min(len) } else { len };
+                if a < b {
+                    text.push_str(&line.text[a..b]);
+                }
+                if i < el {
+                    text.push_str("\r\n");
+                }
             }
-            if !text.is_empty() {
-                copy_text(&text);
-            }
+            copy_text(&text);
             return;
         }
         if let Some(path) = &self.diff_path {
@@ -3384,19 +3643,13 @@ impl App {
         }
     }
 
-    fn copy_diff_line(&self, i: usize) {
-        if let Some(line) = self.diff.as_ref().and_then(|d| d.lines.get(i)) {
-            copy_text(&line.text);
-        }
-    }
-
     fn select_all_diff(&mut self) {
-        let n = self.diff.as_ref().map(|d| d.lines.len()).unwrap_or(0);
-        if n > 0 {
-            self.diff_sel = Some((0, n - 1));
-            self.diff_anchor = Some(0);
-            self.invalidate();
-        }
+        let Some(d) = &self.diff else { return };
+        let Some(last) = d.lines.len().checked_sub(1) else { return };
+        let end = (last, d.lines[last].text.len());
+        self.diff_sel = Some(((0, 0), end));
+        self.diff_anchor = Some((0, 0));
+        self.invalidate();
     }
 
     /// Полный сброс поиска — при смене файла, очистке diff и загрузке новых
@@ -3530,6 +3783,13 @@ impl App {
     }
 
     pub fn on_key(&mut self, vk: usize) {
+        if self.menu.is_some() {
+            if vk == VK_ESCAPE {
+                self.menu = None;
+                self.invalidate();
+            }
+            return;
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
         // Ctrl+C — копировать выделение diff, иначе путь открытого файла.
@@ -3628,6 +3888,8 @@ impl App {
             | Hover::BtnDiffClose
             | Hover::BtnDiffWrap
             | Hover::BtnFindClose
+            | Hover::FindPrev
+            | Hover::FindNext
             | Hover::EmptyOpen
             | Hover::FileRow(_)
             | Hover::MiniDiff
@@ -3658,6 +3920,7 @@ impl App {
     /// Контекстное меню по правому клику (координаты клиентские).
     /// `false` — точка на кастомной шапке, там решает DefWindowProc.
     pub fn on_context_menu(&mut self, x: i32, y: i32) -> bool {
+        self.clear_tooltip();
         if x < 0 || y < 0 || x >= self.cw || y >= self.ch {
             return false;
         }
@@ -3670,88 +3933,79 @@ impl App {
         }
 
         let hit = self.hit_test(x, y);
-        let diff_ctx = g.diff.contains(x, y);
-        let line = if diff_ctx { self.diff_line_at(x, y) } else { None };
-        let row = match hit {
-            Hover::Row(i) => Some(i),
-            _ => None,
-        };
-        let file = match hit {
-            Hover::FileRow(i) => Some(i),
-            _ => None,
-        };
-
-        // id == 0 — разделитель.
-        let mut items: Vec<(u32, &str, bool)> = Vec::new();
-        if diff_ctx {
-            items.push((CTX_COPY, "Копировать", self.diff_sel_range().is_some()));
-            items.push((CTX_COPY_LINE, "Копировать строку", line.is_some()));
-            items.push((CTX_COPY_PATH, "Копировать путь файла", self.diff_path.is_some()));
-            items.push((0, "", false));
-            items.push((
-                CTX_SELECT_ALL,
-                "Выделить всё",
-                self.diff.as_ref().is_some_and(|d| !d.lines.is_empty()),
-            ));
-        } else if row.is_some() {
-            items.push((CTX_COMMIT_ID, "Копировать ID коммита", true));
-            items.push((CTX_COMMIT_MSG, "Копировать сообщение коммита", true));
-        } else if file.is_some() {
-            items.push((CTX_FILE_PATH, "Копировать путь файла", true));
+        let mut items: Vec<MenuItem> = Vec::new();
+        let mut row = None;
+        let mut file = None;
+        if g.diff.contains(x, y) {
+            items.push(MenuItem {
+                id: CTX_COPY,
+                label: "Копировать".into(),
+                enabled: self.diff_sel_nonempty(),
+            });
+            items.push(MenuItem { id: 0, label: String::new(), enabled: false });
+            items.push(MenuItem {
+                id: CTX_SELECT_ALL,
+                label: "Выделить всё".into(),
+                enabled: self.diff.as_ref().is_some_and(|d| !d.lines.is_empty()),
+            });
+        } else if let Hover::Row(i) = hit {
+            row = Some(i);
+            items.push(MenuItem {
+                id: CTX_COMMIT_ID,
+                label: "Копировать ID коммита".into(),
+                enabled: true,
+            });
+            items.push(MenuItem {
+                id: CTX_COMMIT_MSG,
+                label: "Копировать сообщение".into(),
+                enabled: true,
+            });
+        } else if let Hover::FileRow(i) = hit {
+            file = Some(i);
+            items.push(MenuItem {
+                id: CTX_FILE_PATH,
+                label: "Копировать путь файла".into(),
+                enabled: true,
+            });
         } else {
             return true;
         }
 
-        let menu = unsafe { CreatePopupMenu() };
-        if menu.is_null() {
-            return true;
-        }
-        for &(id, label, enabled) in &items {
-            unsafe {
-                if id == 0 {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                } else {
-                    let wide = to_wide(label);
-                    let flags = MF_STRING | if enabled { 0 } else { MF_GRAYED };
-                    AppendMenuW(menu, flags, id as usize, wide.as_ptr());
+        self.menu = Some(MenuState {
+            x,
+            y,
+            items,
+            rect: Rect::new(x, y, 0, 0),
+            rows: Vec::new(),
+            hot: None,
+            row,
+            file,
+        });
+        self.invalidate();
+        true
+    }
+
+    /// Клик при открытом меню: попадание в пункт выполняет команду, любой
+    /// другой клик просто закрывает меню.
+    fn menu_click(&mut self, x: i32, y: i32) {
+        let Some(m) = self.menu.take() else { return };
+        if m.rect.contains(x, y) {
+            for (idx, item) in m.items.iter().enumerate() {
+                let inside = m.rows.get(idx).is_some_and(|r| r.contains(x, y));
+                if item.id != 0 && inside {
+                    if item.enabled {
+                        self.run_menu_cmd(item.id, m.row, m.file);
+                    }
+                    break;
                 }
             }
         }
+        self.invalidate();
+    }
 
-        let mut pt = POINT { x, y };
-        unsafe {
-            ClientToScreen(self.hwnd, &mut pt);
-            // Без этого меню может не закрыться по клику вне него.
-            SetForegroundWindow(self.hwnd);
-        }
-        let cmd = unsafe {
-            TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                std::ptr::null(),
-            )
-        };
-        unsafe {
-            DestroyMenu(menu);
-            let _ = PostMessageW(self.hwnd, WM_NULL, 0, 0);
-        }
-
-        match cmd as u32 {
+    fn run_menu_cmd(&mut self, id: u32, row: Option<usize>, file: Option<usize>) {
+        match id {
             CTX_COPY => self.copy_diff_selection(),
-            CTX_COPY_LINE => {
-                if let Some(i) = line {
-                    self.copy_diff_line(i);
-                }
-            }
-            CTX_COPY_PATH => {
-                if let Some(path) = &self.diff_path {
-                    copy_text(path);
-                }
-            }
             CTX_SELECT_ALL => self.select_all_diff(),
             CTX_COMMIT_ID => {
                 if let Some(hash) = row.and_then(|i| self.commits.get(i)).map(|c| c.hash.clone()) {
@@ -3776,8 +4030,85 @@ impl App {
             }
             _ => {}
         }
-        self.invalidate();
-        true
+    }
+
+    /// Собственное меню: тёмный фон, скругление и подсветка пункта — в стиле
+    /// остального интерфейса. Размеры считаются здесь же и кешируются для
+    /// попаданий мышью.
+    fn draw_menu(&mut self, p: &mut Painter) {
+        if self.menu.is_none() {
+            return;
+        }
+        let pad = self.s(12.0);
+        let item_h = self.s(28.0);
+        let sep_h = self.s(9.0);
+        let radius = self.s(6.0) as f32;
+        let edge = self.s(4.0);
+        let shadow_off = self.s(3.0);
+        let inner_pad = self.s(4.0);
+        let inner_w = self.s(8.0);
+        let hot_radius = self.s(4.0) as f32;
+        let cw = self.cw;
+        let ch = self.ch;
+        let font = self.fonts.ui;
+        let min_w = self.s(80.0);
+        let top_pad = self.s(6.0);
+        let base_w = self.s(140.0);
+        let base_h = self.s(12.0);
+
+        let Some(m) = self.menu.as_mut() else { return };
+        let mut w = base_w;
+        let mut h = base_h;
+        for item in &m.items {
+            if item.id != 0 {
+                w = w.max(p.text_width(&item.label, font) + pad * 2);
+            }
+            h += if item.id == 0 { sep_h } else { item_h };
+        }
+        let w = w.min((cw - edge * 2).max(min_w));
+        let x = m.x.min(cw - w - edge).max(edge);
+        let y = m.y.min(ch - h - edge).max(edge);
+        m.rect = Rect::new(x, y, w, h);
+        m.rows.clear();
+        let mut cy = y + top_pad;
+        for item in &m.items {
+            let rh = if item.id == 0 { sep_h } else { item_h };
+            m.rows.push(Rect::new(x, cy, w, rh));
+            cy += rh;
+        }
+
+        p.round(
+            Rect::new(x + shadow_off, y + shadow_off, w, h),
+            radius,
+            0x50000000,
+        );
+        p.round(m.rect, radius, PANEL_TOP);
+        p.round_stroke(m.rect, radius, 1.0, LINE);
+
+        for (idx, item) in m.items.iter().enumerate() {
+            let Some(r) = m.rows.get(idx).copied() else { continue };
+            if item.id == 0 {
+                p.fill(
+                    Rect::new(r.x + pad, r.y + r.h / 2, (r.w - pad * 2).max(0), 1),
+                    LINE_SOFT,
+                );
+                continue;
+            }
+            if m.hot == Some(idx) && item.enabled {
+                p.round(
+                    Rect::new(r.x + inner_pad, r.y + 1, (r.w - inner_w).max(0), r.h - 2),
+                    hot_radius,
+                    BTN_HOVER,
+                );
+            }
+            p.text(
+                &item.label,
+                Rect::new(r.x + pad, r.y, (r.w - pad * 2).max(0), r.h),
+                if item.enabled { TEXT } else { TEXT_FAINT },
+                font,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
     }
 
     pub fn open_folder_dialog(&mut self) {
@@ -3862,6 +4193,16 @@ fn syn_color(syn: Syn) -> u32 {
         Syn::Operator => SYN_OPERATOR,
         Syn::Var => SYN_VAR,
     }
+}
+
+fn draw_chevron(p: &mut Painter, r: Rect, up: bool, color: u32, u: i32) {
+    let cx = (r.x + r.w / 2) as f32;
+    let cy = (r.y + r.h / 2) as f32;
+    let w = (u * 3) as f32;
+    let h = (u * 2) as f32;
+    let dy = if up { 1.0 } else { -1.0 };
+    p.line(cx - w, cy + h * 0.5 * dy, cx, cy - h * 0.5 * dy, 1.4, color);
+    p.line(cx, cy - h * 0.5 * dy, cx + w, cy + h * 0.5 * dy, 1.4, color);
 }
 
 fn draw_run(
@@ -3953,6 +4294,18 @@ fn char_cells(c: char) -> i32 {
 
 fn cells_width(s: &str, cw: i32) -> i32 {
     s.chars().map(|c| char_cells(c) * cw).sum()
+}
+
+/// Байтовое смещение в `text[from..to]` по номеру клетки (для попадания мышью).
+fn byte_at_cells(text: &str, from: usize, to: usize, cells: i32) -> usize {
+    let mut acc = 0i32;
+    let mut idx = from;
+    while idx < to && acc < cells {
+        let Some(c) = text[idx..].chars().next() else { break };
+        acc += char_cells(c);
+        idx += c.len_utf8();
+    }
+    idx
 }
 
 /// Разложить строку diff на окрашенные фрагменты с переносом по словам.

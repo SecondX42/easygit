@@ -169,6 +169,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 0
             }
+            WM_MOUSEHWHEEL => {
+                if let Some(a) = get_app(hwnd) {
+                    let delta = hi_word(wp as LPARAM);
+                    let mut pt = POINT { x: lo_word(lp), y: hi_word(lp) };
+                    ScreenToClient(hwnd, &mut pt);
+                    a.on_hwheel(pt.x, pt.y, delta);
+                }
+                0
+            }
             WM_CONTEXTMENU => {
                 // lParam — экранные координаты; при вызове с клавиатуры там -1,-1.
                 let mut pt = POINT { x: lo_word(lp), y: hi_word(lp) };
