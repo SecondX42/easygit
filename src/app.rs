@@ -2180,7 +2180,8 @@ impl App {
             return;
         }
 
-        let gutter = self.s(52.0);
+        // Две колонки номеров: старая и новая версия, затем маркер и текст.
+        let gutter = self.s(82.0);
         let text_x = body.x + gutter;
         // Место под миникарту и скроллбар резервируем сразу: иначе на первом
         // кадре содержимое ещё не измерено и панель успела бы «прыгнуть».
@@ -2275,16 +2276,20 @@ impl App {
                     }
                 } else {
                     let nh = first_h.min(rr.h);
-                    // Одна колонка номеров: у удалённых строк — старая нумерация,
-                    // у остальных — новая (как в обычном unified diff).
-                    let num = match line.kind {
-                        DiffKind::Del => line.old,
-                        _ => line.new,
-                    };
-                    let label = num.map(|n| n.to_string()).unwrap_or_default();
+                    // Две колонки: старая и новая нумерация (как в обычном
+                    // unified diff). У `−` заполнена левая, у `+` — правая.
+                    let old_label = line.old.map(|n| n.to_string()).unwrap_or_default();
+                    let new_label = line.new.map(|n| n.to_string()).unwrap_or_default();
                     p.text(
-                        &label,
+                        &old_label,
                         Rect::new(body.x + self.s(4.0), rr.y, num_w, nh),
+                        TEXT_FAINT,
+                        self.fonts.mono_small,
+                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                    p.text(
+                        &new_label,
+                        Rect::new(body.x + self.s(36.0), rr.y, num_w, nh),
                         TEXT_FAINT,
                         self.fonts.mono_small,
                         DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -2296,7 +2301,7 @@ impl App {
                     };
                     p.text(
                         marker,
-                        Rect::new(body.x + self.s(37.0), rr.y, self.s(10.0), nh),
+                        Rect::new(body.x + self.s(68.0), rr.y, self.s(10.0), nh),
                         fg,
                         self.fonts.mono_small,
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
