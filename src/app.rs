@@ -2097,7 +2097,7 @@ impl App {
             return;
         }
 
-        let gutter = self.s(86.0);
+        let gutter = self.s(52.0);
         let text_x = body.x + gutter;
         // Место под миникарту и скроллбар резервируем сразу: иначе на первом
         // кадре содержимое ещё не измерено и панель успела бы «прыгнуть».
@@ -2134,7 +2134,7 @@ impl App {
         let Some(d) = &self.diff else { return };
         let saved = p.clip(body);
         let mut y = body.y + self.s(4.0) - self.diff_scroll.round() as i32;
-        let num_w = self.s(32.0);
+        let num_w = self.s(30.0);
         let first_h = self.s(16.0);
         for (i, line) in d.lines.iter().enumerate() {
             let h = self.diff_heights.get(i).copied().unwrap_or(first_h);
@@ -2160,18 +2160,16 @@ impl App {
                     );
                 } else {
                     let nh = first_h.min(rr.h);
-                    let ol = line.old.map(|n| n.to_string()).unwrap_or_default();
-                    let nl = line.new.map(|n| n.to_string()).unwrap_or_default();
+                    // Одна колонка номеров: у удалённых строк — старая нумерация,
+                    // у остальных — новая (как в обычном unified diff).
+                    let num = match line.kind {
+                        DiffKind::Del => line.old,
+                        _ => line.new,
+                    };
+                    let label = num.map(|n| n.to_string()).unwrap_or_default();
                     p.text(
-                        &ol,
-                        Rect::new(body.x + self.s(6.0), rr.y, num_w, nh),
-                        TEXT_FAINT,
-                        self.fonts.mono_small,
-                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                    );
-                    p.text(
-                        &nl,
-                        Rect::new(body.x + self.s(42.0), rr.y, num_w, nh),
+                        &label,
+                        Rect::new(body.x + self.s(4.0), rr.y, num_w, nh),
                         TEXT_FAINT,
                         self.fonts.mono_small,
                         DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -2183,7 +2181,7 @@ impl App {
                     };
                     p.text(
                         marker,
-                        Rect::new(body.x + self.s(74.0), rr.y, self.s(10.0), nh),
+                        Rect::new(body.x + self.s(37.0), rr.y, self.s(10.0), nh),
                         fg,
                         self.fonts.mono_small,
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
