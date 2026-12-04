@@ -68,8 +68,6 @@ pub struct FileStat {
 pub struct Detail {
     pub body: String,
     pub files: Vec<FileStat>,
-    pub added: i64,
-    pub removed: i64,
     pub merge: bool,
 }
 
@@ -355,8 +353,6 @@ pub fn details(root: &str, hash: &str, merge: bool) -> Result<Detail, String> {
     .unwrap_or_default();
 
     let mut files = Vec::new();
-    let mut added = 0i64;
-    let mut removed = 0i64;
     if !merge {
         // Статус файла (A/M/D/R…) берём из отдельного вывода: numstat его не даёт.
         let mut status: HashMap<String, char> = HashMap::new();
@@ -387,8 +383,6 @@ pub fn details(root: &str, hash: &str, merge: bool) -> Result<Detail, String> {
                 if parts.len() < 3 {
                     continue;
                 }
-                let a: i64 = parts[0].parse().unwrap_or(0);
-                let d: i64 = parts[1].parse().unwrap_or(0);
                 let (mut path, mut old) = if parts.len() >= 4 {
                     (parts[3].to_string(), Some(parts[2].to_string()))
                 } else {
@@ -402,13 +396,11 @@ pub fn details(root: &str, hash: &str, merge: bool) -> Result<Detail, String> {
                     }
                 }
                 let st = status.get(&path).copied().unwrap_or('M');
-                added += a;
-                removed += d;
                 files.push(FileStat { path, old_path: old, status: st });
             }
         }
     }
-    Ok(Detail { body, files, added, removed, merge })
+    Ok(Detail { body, files, merge })
 }
 
 const DIFF_LIMIT: usize = 8000;

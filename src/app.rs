@@ -63,7 +63,6 @@ enum Hover {
     ThumbMain,
     ThumbDiff,
     MiniDiff,
-    CopyHash,
     EmptyOpen,
 }
 
@@ -114,7 +113,6 @@ pub struct App {
 
     scroll: f32,
     file_rects: Vec<Rect>,
-    copy_hash_rect: Rect,
     /// Полная высота выбранной строки вместе с раскрытым блоком (файлы и тело).
     expanded_h: f32,
 
@@ -182,7 +180,6 @@ impl App {
             error: None,
             scroll: 0.0,
             file_rects: Vec::new(),
-            copy_hash_rect: Rect::new(0, 0, 0, 0),
             expanded_h: 0.0,
             diff: None,
             diff_error: None,
@@ -600,7 +597,6 @@ impl App {
         }
         self.sel = i;
         self.file_rects.clear();
-        self.copy_hash_rect = Rect::new(0, 0, 0, 0);
         // Пока детали не загрузились, резервируем место под строку «загрузка».
         self.expanded_h = self.row_h() + self.s(30.0) as f32;
         self.sel_hash = self.commits.get(i).map(|c| c.hash.clone());
@@ -803,9 +799,6 @@ impl App {
         }
         // история: раскрытый блок выбранного коммита и сами коммиты
         if g.list.contains(x, y) {
-            if self.copy_hash_rect.contains(x, y) {
-                return Hover::CopyHash;
-            }
             if let Some(i) = self.file_rects.iter().position(|r| r.contains(x, y)) {
                 return Hover::FileRow(i);
             }
@@ -1342,7 +1335,6 @@ impl App {
         }
 
         self.file_rects.clear();
-        self.copy_hash_rect = Rect::new(0, 0, 0, 0);
 
         let saved = p.clip(list);
         // Раскрытый блок выбранного коммита занимает место в виртуальном списке:
@@ -1633,39 +1625,19 @@ impl App {
         let file_row_h = self.s(22.0);
         let line_h = self.s(18.0);
 
-        // Статистика и ссылка «копировать хеш» делят нижнюю строку блока.
-        let copy_w = p.text_width("копировать хеш", self.fonts.small) + self.s(4.0);
-        let (add, rem, rw, aw) = match &detail {
-            Some(d) if !merge => {
-                let add = format!("+{}", d.added);
-                let rem = format!("−{}", d.removed);
-                let rw = p.text_width(&rem, self.fonts.small);
-                let aw = p.text_width(&add, self.fonts.small);
-                (Some(add), Some(rem), rw, aw)
-            }
-            _ => (None, None, 0, 0),
-        };
-        let stats_w = if rem.is_some() {
-            rw + self.s(10.0) + aw
-        } else {
-            0
-        };
-        let link_right = right - stats_w - if stats_w > 0 { self.s(12.0) } else { 0 };
-        let msg_w = (link_right - x - self.s(10.0)).max(0);
-
         let files_h = if detail.is_none() {
             line_h
         } else if merge {
             p.text_height(
                 "Слияние: комбинированный diff не показывается",
                 self.fonts.small,
-                msg_w,
+                w,
                 flags,
             )
         } else if nfiles == 0 {
             line_h
         } else {
-            line_h + self.s(4.0) + nfiles as i32 * file_row_h
+            nfiles as i32 * file_row_h
         };
         let total_h = self.s(6.0) + files_h + self.s(8.0);
 
@@ -1676,67 +1648,28 @@ impl App {
         );
 
         let mut y = top + self.s(6.0);
-        let copy_rect = Rect::new(link_right - copy_w, y, copy_w, line_h);
-        self.copy_hash_rect = copy_rect;
-        let hot_copy = self.hover == Hover::CopyHash;
-        p.text(
-            "копировать хеш",
-            copy_rect,
-            if hot_copy { ACCENT } else { TEXT_FAINT },
-            self.fonts.small,
-            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
 
         match &detail {
             None => {
                 let msg = if self.loading_detail { "загрузка деталей…" } else { "нет данных" };
                 p.text(
                     msg,
-                    Rect::new(x, y, msg_w, line_h),
+                    Rect::new(x, y, w, line_h),
                     TEXT_FAINT,
                     self.fonts.small,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
                 );
             }
-            Some(d) if merge => {
+            Some(_) if merge => {
                 p.text(
                     "Слияние: комбинированный diff не показывается",
-                    Rect::new(x, y, msg_w, files_h),
+                    Rect::new(x, y, w, files_h),
                     TEXT_FAINT,
                     self.fonts.small,
                     flags,
                 );
             }
             Some(d) => {
-                let title = format!(
-                    "ИЗМЕНЕНИЯ  ·  {}",
-                    util::plural(d.files.len() as i64, "файл", "файла", "файлов")
-                );
-                p.text(
-                    &title,
-                    Rect::new(x, y, (copy_rect.x - x - self.s(8.0)).max(0), line_h),
-                    TEXT_FAINT,
-                    self.fonts.small,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
-                if let (Some(add), Some(rem)) = (&add, &rem) {
-                    p.text(
-                        rem,
-                        Rect::new(right - rw, y, rw + 1, line_h),
-                        if d.removed > 0 { RED } else { TEXT_FAINT },
-                        self.fonts.small,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                    );
-                    p.text(
-                        add,
-                        Rect::new(right - rw - self.s(10.0) - aw, y, aw + 1, line_h),
-                        if d.added > 0 { GREEN } else { TEXT_FAINT },
-                        self.fonts.small,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                    );
-                }
-                y += line_h + self.s(4.0);
-
                 if d.files.is_empty() {
                     p.text(
                         "Пустой коммит",
@@ -2385,7 +2318,6 @@ impl App {
                     }
                 }
             }
-            Hover::CopyHash => self.copy_hash(),
             Hover::None => {}
         }
         self.invalidate();
@@ -2538,7 +2470,6 @@ impl App {
             | Hover::BtnDiffClose
             | Hover::EmptyOpen
             | Hover::FileRow(_)
-            | Hover::CopyHash
             | Hover::MiniDiff
             | Hover::Row(_) => IDC_HAND,
             _ => IDC_ARROW,
@@ -2591,27 +2522,6 @@ impl App {
                 if !s.is_empty() {
                     self.open_repo(s);
                 }
-            }
-        }
-    }
-
-    fn copy_hash(&mut self) {
-        let Some(hash) = self.sel_hash.clone() else { return };
-        let wide = to_wide(&hash);
-        unsafe {
-            if OpenClipboard(self.hwnd) != 0 {
-                EmptyClipboard();
-                let bytes = wide.len() * 2;
-                let mem = GlobalAlloc(0x0002, bytes);
-                if mem != 0 {
-                    let p = GlobalLock(mem) as *mut u16;
-                    if !p.is_null() {
-                        std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                        GlobalUnlock(mem);
-                    }
-                    SetClipboardData(13, mem);
-                }
-                CloseClipboard();
             }
         }
     }
