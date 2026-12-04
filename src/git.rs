@@ -525,8 +525,10 @@ fn blob_size(root: &str, spec: &str) -> Option<u64> {
     decode(&out).trim().parse().ok()
 }
 
-/// Форматы, которые умеет декодировать GDI+.
-const IMAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "bmp", "ico", "tif", "tiff"];
+/// Форматы, которые показываем картинкой. WebP идёт через WIC, остальные —
+/// через GDI+. SVG намеренно не здесь: это текст, у него обычный diff с
+/// XML-подсветкой.
+const IMAGE_EXTS: [&str; 9] = ["png", "jpg", "jpeg", "gif", "bmp", "ico", "tif", "tiff", "webp"];
 /// Больше этого blob не читаем даже ради превью.
 const IMAGE_MAX_BYTES: u64 = 24 * 1024 * 1024;
 /// Ограничение исходного растра: 25 Мп ≈ 100 МБ в BGRA — уже перебор.
@@ -556,12 +558,10 @@ pub fn is_image(path: &str) -> bool {
 /// бесполезен. Ищем обе версии — добавленный/удалённый файл даст только одну.
 fn image_diff(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Diff {
     let new_spec = format!("{hash}:{path}");
-    let old_spec = format!(
-        "{hash}^:{}",
-        old_path.filter(|p| *p != path).unwrap_or(path)
-    );
-    let old = image_blob(root, &old_spec);
-    let new = image_blob(root, &new_spec);
+    let old_name = old_path.filter(|p| *p != path).unwrap_or(path);
+    let old_spec = format!("{hash}^:{old_name}");
+    let old = image_blob(root, &old_spec, is_webp_path(old_name));
+    let new = image_blob(root, &new_spec, is_webp_path(path));
 
     let mut img = ImageDiff {
         old_error: old.as_ref().and_then(|r| r.as_ref().err().cloned()),
@@ -588,8 +588,19 @@ fn image_diff(root: &str, hash: &str, path: &str, old_path: Option<&str>) -> Dif
     Diff { image: Some(img), ..Diff::default() }
 }
 
+fn is_webp_path(path: &str) -> bool {
+    path.rsplit('.')
+        .next()
+        .map(|ext| ext.eq_ignore_ascii_case("webp"))
+        .unwrap_or(false)
+}
+
+fn has_webp_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
 /// `None` — версии нет; `Some(Err)` — есть, но не читается/не декодируется.
-fn image_blob(root: &str, spec: &str) -> Option<Result<ImagePreview, String>> {
+fn image_blob(root: &str, spec: &str, webp: bool) -> Option<Result<ImagePreview, String>> {
     let size = blob_size(root, spec)?;
     if size > IMAGE_MAX_BYTES {
         return Some(Err(format!(
@@ -601,7 +612,7 @@ fn image_blob(root: &str, spec: &str) -> Option<Result<ImagePreview, String>> {
         Ok(b) => b,
         Err(_) => return Some(Err("Не удалось прочитать файл".into())),
     };
-    Some(decode_image(&bytes))
+    Some(decode_image(&bytes, webp))
 }
 
 unsafe fn stream_release(stream: *mut c_void) {
@@ -615,10 +626,14 @@ unsafe fn stream_release(stream: *mut c_void) {
     release(stream);
 }
 
-/// Декодирует blob средствами GDI+, включая кадры анимированного GIF.
-fn decode_image(bytes: &[u8]) -> Result<ImagePreview, String> {
+/// Декодирует blob: WebP — через WIC (только первый кадр), остальные форматы —
+/// средствами GDI+, включая кадры анимированного GIF.
+fn decode_image(bytes: &[u8], webp: bool) -> Result<ImagePreview, String> {
     if bytes.is_empty() {
         return Err("Пустой файл".into());
+    }
+    if webp || has_webp_magic(bytes) {
+        return decode_webp_image(bytes);
     }
     unsafe {
         let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
@@ -704,6 +719,31 @@ fn decode_image(bytes: &[u8]) -> Result<ImagePreview, String> {
             frames,
         })
     }
+}
+
+/// WebP декодируется через WIC. Анимированный WebP показываем первым кадром:
+/// покадровая поддержка тянет за собой метаданные и таймеры, а выгода мала.
+fn decode_webp_image(bytes: &[u8]) -> Result<ImagePreview, String> {
+    let src = crate::imagedecode::decode_webp(bytes, IMAGE_MAX_PIXELS)?;
+    let (w, h) = preview_dims(src.width, src.height, IMAGE_PREVIEW_MAX);
+    // WIC отдаёт BGRA с плотным stride; scale_bgra ждёт именно его.
+    let stride = (src.width as usize * 4) as i32;
+    let pixels = scale_bgra(
+        src.pixels.as_ptr(),
+        src.width as usize,
+        src.height as usize,
+        stride,
+        w,
+        h,
+    );
+    Ok(ImagePreview {
+        src_w: src.width,
+        src_h: src.height,
+        w: w as u32,
+        h: h as u32,
+        bytes: bytes.len() as u64,
+        frames: vec![ImageFrame { pixels, delay_ms: 0 }],
+    })
 }
 
 /// Задержки кадров GIF (PropertyTagFrameDelay, единицы — 1/100 с).

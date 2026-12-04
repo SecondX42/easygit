@@ -6,6 +6,7 @@ mod gdi;
 mod git;
 mod graph;
 mod highlight;
+mod imagedecode;
 mod theme;
 mod util;
 mod win32;

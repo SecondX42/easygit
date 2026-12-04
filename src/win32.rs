@@ -1,7 +1,7 @@
 //! Минимальные FFI-объявления Win32 / GDI / GDI+.
 //! Внешних крейтов нет: всё, что нужно, объявлено здесь вручную.
 
-#![allow(non_snake_case, non_camel_case_types, dead_code)]
+#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code)]
 
 use std::ffi::c_void;
 
@@ -357,6 +357,61 @@ pub struct PropertyItem {
 /// PropertyTagFrameDelay: массив задержек кадров в 1/100 секунды.
 pub const PROP_TAG_FRAME_DELAY: u32 = 0x5100;
 
+// ---- WIC (Windows Imaging Component) ----
+
+/// GUID в раскладке COM: те же 16 байт, что и у `DEFINE_GUID`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+/// Классическая фабрика WIC (доступна начиная с Vista).
+pub const CLSID_WICImagingFactory: GUID = GUID {
+    data1: 0xCACA_F262,
+    data2: 0x9370,
+    data3: 0x4615,
+    data4: [0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A],
+};
+
+pub const IID_IWICImagingFactory: GUID = GUID {
+    data1: 0xEC5E_C8A9,
+    data2: 0xC395,
+    data3: 0x4314,
+    data4: [0x9C, 0x77, 0x54, 0xD7, 0xA9, 0x35, 0xFF, 0x70],
+};
+
+/// 32bpp BGRA — формат, в котором работает `git::scale_bgra`.
+pub const GUID_WICPixelFormat32bppBGRA: GUID = GUID {
+    data1: 0x6FDD_C324,
+    data2: 0x4E03,
+    data3: 0x4BFE,
+    data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x0F],
+};
+
+pub const WIC_DECODE_METADATA_CACHE_ON_LOAD: u32 = 0x1;
+pub const WIC_BITMAP_DITHER_NONE: u32 = 0;
+pub const WIC_BITMAP_PALETTE_CUSTOM: u32 = 0;
+
+/// Прямоугольник WIC; `null` вместо него означает всё изображение.
+#[repr(C)]
+#[derive(Default)]
+pub struct WICRect {
+    pub X: i32,
+    pub Y: i32,
+    pub Width: i32,
+    pub Height: i32,
+}
+
+// ---- COM ----
+pub const S_OK: i32 = 0;
+pub const S_FALSE: i32 = 1;
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1;
+pub const COINIT_MULTITHREADED: u32 = 0x0;
+
 #[link(name = "user32")]
 extern "system" {
     pub fn RegisterClassExW(lpWndClass: *const WNDCLASSEXW) -> ATOM;
@@ -589,6 +644,15 @@ extern "system" {
     pub fn CoTaskMemFree(p: *mut c_void);
     pub fn OleInitialize(reserved: *mut c_void) -> i32;
     pub fn OleUninitialize();
+    pub fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    pub fn CoUninitialize();
+    pub fn CoCreateInstance(
+        rclsid: *const GUID,
+        punkouter: *mut c_void,
+        clsctx: u32,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
 }
 
 // ---- Утилиты ----
