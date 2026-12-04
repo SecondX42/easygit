@@ -41,7 +41,8 @@ const IMG_ZOOM_STEP: f32 = 1.2;
 /// Двойной клик по картинке распознаём сами: сюда приходит и WM_LBUTTONDBLCLK.
 const IMG_DBL_CLICK: Duration = Duration::from_millis(400);
 
-// Клавиши, которых нет в `win32.rs`, но нужны просмотру картинок.
+// Клавиши, которых нет в `win32.rs`, но нужны приложению.
+const VK_TAB: usize = 0x09;
 const VK_SPACE: usize = 0x20;
 const VK_0: usize = 0x30;
 const VK_NUMPAD0: usize = 0x60;
@@ -459,6 +460,9 @@ pub struct App {
 
     sel: usize,
     sel_hash: Option<String>,
+    /// Файл раскрытого коммита под клавиатурным фокусом (не путать с
+    /// `diff_path` — открытым файлом).
+    file_sel: Option<usize>,
     detail: Option<git::Detail>,
     detail_cache: HashMap<String, git::Detail>,
     loading_log: bool,
@@ -602,6 +606,7 @@ impl App {
             lanes: 0,
             sel: 0,
             sel_hash: None,
+            file_sel: None,
             detail: None,
             detail_cache: HashMap::new(),
             loading_log: false,
@@ -848,6 +853,8 @@ impl App {
         if let Some(d) = self.detail_cache.get(&hash) {
             self.detail = Some(d.clone());
             self.loading_detail = false;
+            self.expanded_h = self.expanded_height();
+            self.clamp_scroll();
             return;
         }
         let Some(repo) = &self.repo else { return };
@@ -963,6 +970,7 @@ impl App {
         self.diff_sel = None;
         self.diff_anchor = None;
         self.img_click = None;
+        self.file_sel = None;
         self.find_reset();
         if self.diff.is_none()
             && self.diff_img.is_none()
@@ -1097,6 +1105,7 @@ impl App {
                             self.refs = ok.refs;
                             self.commits = ok.commits;
                             self.lanes = ok.lanes;
+                            self.file_sel = None;
 
                             // сохраняем выбор, если коммит остался в списке
                             let mut idx = 0;
@@ -1149,7 +1158,14 @@ impl App {
                     if Some(&hash) == self.sel_hash.as_ref() {
                         self.loading_detail = false;
                         match res {
-                            Ok(d) => self.detail = Some(d),
+                            Ok(d) => {
+                                self.detail = Some(d);
+                                self.expanded_h = self.expanded_height();
+                                self.clamp_scroll();
+                                if self.file_sel.is_some_and(|i| i >= self.files_len()) {
+                                    self.file_sel = None;
+                                }
+                            }
                             Err(_) => self.detail = None,
                         }
                     }
@@ -1286,6 +1302,128 @@ impl App {
         self.start_scroll_anim();
     }
 
+    /// Сколько файлов у выбранного коммита (0, пока детали не загрузились).
+    fn files_len(&self) -> usize {
+        self.detail.as_ref().map(|d| d.files.len()).unwrap_or(0)
+    }
+
+    /// Высота раскрытого блока по известным данным. Совпадает с `draw_expanded`
+    /// и позволяет прокручивать фокус по файлам до первой отрисовки.
+    fn expanded_height(&self) -> f32 {
+        let n = self.files_len();
+        let files_h = if n == 0 { self.s(18.0) } else { n as i32 * self.s(22.0) };
+        self.row_h() + (self.s(6.0) + files_h + self.s(8.0)) as f32
+    }
+
+    /// Прокрутить список так, чтобы строка файла `i` была видна. Позиция
+    /// считается по геометрии раскрытого блока, а не по `file_rects`: те
+    /// заполняются только во время отрисовки.
+    fn ensure_file_visible(&mut self, i: usize) {
+        self.expanded_h = self.expanded_height();
+        let g = self.geom();
+        let view = g.list.h as f32;
+        if view <= 0.0 {
+            return;
+        }
+        let row_h = self.row_h();
+        let file_row_h = self.s(22.0) as f32;
+        let top = self.sel as f32 * row_h + row_h + self.s(6.0) as f32 + i as f32 * file_row_h;
+        let bottom = top + file_row_h;
+        let mut target = self.scroll_target;
+        if top < target {
+            target = top;
+        } else if bottom > target + view {
+            target = bottom - view;
+        }
+        let max = self.max_scroll(g.list.h);
+        self.scroll_target = target.clamp(0.0, max);
+        self.start_scroll_anim();
+        self.invalidate();
+    }
+
+    fn set_file_focus(&mut self, i: usize) {
+        self.file_sel = Some(i);
+        self.ensure_file_visible(i);
+    }
+
+    /// ↓: файлы текущего коммита, с последнего — к следующему коммиту.
+    fn nav_down(&mut self) {
+        let n = self.files_len();
+        if n == 0 {
+            if !self.commits.is_empty() {
+                self.select((self.sel + 1).min(self.commits.len() - 1));
+            }
+            return;
+        }
+        match self.file_sel {
+            Some(i) if i + 1 < n => self.set_file_focus(i + 1),
+            Some(_) => {
+                if self.sel + 1 < self.commits.len() {
+                    self.select(self.sel + 1);
+                }
+            }
+            None => self.set_file_focus(0),
+        }
+    }
+
+    /// ↑: файлы текущего коммита, с первого — к предыдущему коммиту.
+    fn nav_up(&mut self) {
+        let n = self.files_len();
+        if n == 0 {
+            if self.sel > 0 {
+                self.select(self.sel - 1);
+            }
+            return;
+        }
+        match self.file_sel {
+            Some(i) if i > 0 => self.set_file_focus(i - 1),
+            _ => {
+                if self.sel > 0 {
+                    self.select(self.sel - 1);
+                }
+            }
+        }
+    }
+
+    /// Tab / Shift+Tab: циклический переход по файлам текущего коммита.
+    fn nav_tab(&mut self, back: bool) {
+        let n = self.files_len();
+        if n == 0 {
+            return;
+        }
+        let next = match self.file_sel {
+            None => {
+                if back {
+                    n - 1
+                } else {
+                    0
+                }
+            }
+            Some(i) => {
+                if back {
+                    (i + n - 1) % n
+                } else {
+                    (i + 1) % n
+                }
+            }
+        };
+        self.set_file_focus(next);
+    }
+
+    /// Enter: открыть diff файла под фокусом (или первый файл коммита).
+    fn open_focused_file(&mut self) {
+        let n = self.files_len();
+        if n == 0 {
+            return;
+        }
+        let i = self.file_sel.unwrap_or(0).min(n - 1);
+        self.set_file_focus(i);
+        let Some(f) = self.detail.as_ref().and_then(|d| d.files.get(i)) else { return };
+        let path = f.path.clone();
+        let old = f.old_path.clone();
+        self.open_diff(path, old);
+    }
+
     fn select(&mut self, i: usize) {
         if i >= self.commits.len() || i == self.sel && self.detail.is_some() {
             return;
@@ -1295,12 +1433,15 @@ impl App {
             self.clear_diff();
         }
         self.sel = i;
+        self.file_sel = None;
         self.file_rects.clear();
         // Пока детали не загрузились, резервируем место под строку «загрузка».
         self.expanded_h = self.row_h() + self.s(30.0) as f32;
         self.sel_hash = self.commits.get(i).map(|c| c.hash.clone());
         self.ensure_visible();
         self.load_detail();
+        self.expanded_h = self.expanded_height();
+        self.clamp_scroll();
         self.invalidate();
     }
 }
@@ -2884,10 +3025,27 @@ impl App {
                     let rr = Rect::new(x, y, w, file_row_h);
                     self.file_rects.push(rr);
                     let selected = self.diff_path.as_deref() == Some(f.path.as_str());
+                    let focused = self.file_sel == Some(fi);
                     if selected {
-                        p.round(rr, self.s(4.0) as f32, tint(ACCENT, PANEL, 0.16));
+                        p.round(rr, self.s(4.0) as f32, tint(ACCENT, PANEL, if focused { 0.26 } else { 0.16 }));
+                    } else if focused {
+                        p.round(rr, self.s(4.0) as f32, tint(ACCENT, PANEL, 0.20));
                     } else if self.hover == Hover::FileRow(fi) {
                         p.round(rr, self.s(4.0) as f32, HOVER);
+                    }
+                    // Акцентная полоска отличает клавиатурный фокус от просто
+                    // открытого файла (у него подсвечен весь фон).
+                    if focused {
+                        p.round(
+                            Rect::new(
+                                x,
+                                y + self.s(3.0),
+                                self.s(2.0),
+                                (file_row_h - self.s(6.0)).max(1),
+                            ),
+                            self.s(1.0) as f32,
+                            ACCENT,
+                        );
                     }
 
                     // буква статуса, как в VS Code Source Control
@@ -2910,7 +3068,7 @@ impl App {
                     p.text(
                         &name,
                         Rect::new(nx, y, name_w, file_row_h),
-                        if selected { TEXT } else { TEXT_DIM },
+                        if selected || focused { TEXT } else { TEXT_DIM },
                         self.fonts.ui,
                         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
@@ -4442,6 +4600,7 @@ impl App {
             Hover::FindPrev => self.find_step(false),
             Hover::FindNext => self.find_step(true),
             Hover::FileRow(i) => {
+                self.file_sel = Some(i);
                 if let Some(f) = self.detail.as_ref().and_then(|d| d.files.get(i)) {
                     let path = f.path.clone();
                     let old = f.old_path.clone();
@@ -5245,12 +5404,10 @@ impl App {
                     self.clear_diff();
                 }
             }
-            VK_DOWN => {
-                if n > 0 {
-                    self.select((self.sel + 1).min(n - 1));
-                }
-            }
-            VK_UP => self.select(self.sel.saturating_sub(1)),
+            VK_DOWN => self.nav_down(),
+            VK_UP => self.nav_up(),
+            VK_TAB => self.nav_tab(shift),
+            VK_RETURN => self.open_focused_file(),
             VK_NEXT => {
                 let page = (self.ch / self.row_h() as i32).max(1) as usize;
                 if n > 0 {
